@@ -88,10 +88,10 @@ class DockerService:
 
             try:
                 repo.git.checkout(commit_sha)
-            except git.exc.GitCommandError:
-                logger.warning(
-                    "Could not checkout %s, keeping shallow clone HEAD", commit_sha
-                )
+            except git.exc.GitCommandError as exc:
+                raise DockerServiceError(
+                    f"Failed to checkout commit {commit_sha}: {exc}"
+                ) from exc
 
             client = self._get_client()
             image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
@@ -231,6 +231,7 @@ class DockerService:
             branch=branch,
             commit_sha=commit_sha,
             container_id=container_id,
+            image_tag=image_tag,
             url=preview_url,
             status="running",
         )

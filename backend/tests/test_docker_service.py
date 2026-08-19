@@ -368,6 +368,29 @@ class TestDBMethods:
         mock_db.flush.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_create_preview_record_persists_image_tag(self, settings: Settings) -> None:
+        """Should persist image_tag in the preview record."""
+        mock_db = MagicMock()
+        mock_db.add = MagicMock()
+        mock_db.flush = AsyncMock()
+
+        service = DockerService(settings=settings, db_session=mock_db)
+
+        record = await service.create_preview_record(
+            pr_number=42,
+            repo="owner/repo",
+            branch="feature/test",
+            commit_sha="abc123",
+            container_id="container-123",
+            image_tag="ephemeral-preview:abc123",
+            preview_url="https://pr-42.ephemeral.local",
+        )
+
+        assert record.image_tag == "ephemeral-preview:abc123"
+        mock_db.add.assert_called_once()
+        mock_db.flush.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_delete_preview_record_not_found(self, settings: Settings) -> None:
         """Should handle case where record doesn't exist."""
         mock_db = MagicMock()
@@ -381,3 +404,21 @@ class TestDBMethods:
         # Should not raise
         await service.delete_preview_record(99, "owner/repo")
         mock_db.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_build_image_checkout_failure_raises(self, settings: Settings) -> None:
+        """Checkout failure should raise DockerServiceError, not just warn."""
+        import git
+
+        service = DockerService(settings=settings)
+
+        with patch("app.services.docker.git.Repo") as mock_repo_cls:
+            mock_repo = MagicMock()
+            mock_repo_cls.clone_from.return_value = mock_repo
+            mock_repo.git.checkout.side_effect = git.exc.GitCommandError(
+                "checkout", "exit 128"
+            )
+            with pytest.raises(DockerServiceError, match="Failed to checkout"):
+                await service.build_image(
+                    "https://github.com/test/repo.git", "main", "abc123"
+                )

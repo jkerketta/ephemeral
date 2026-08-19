@@ -6,6 +6,7 @@ PR comment management, and event routing.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -20,6 +21,18 @@ import jwt
 from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+
+_preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
+_preview_locks_guard = asyncio.Lock()
+
+
+async def _get_preview_lock(repo: str, pr_number: int) -> asyncio.Lock:
+    """Return a per-PR asyncio.Lock, creating it if necessary."""
+    key = (repo, pr_number)
+    async with _preview_locks_guard:
+        if key not in _preview_locks:
+            _preview_locks[key] = asyncio.Lock()
+        return _preview_locks[key]
 
 
 class GitHubServiceError(Exception):
@@ -317,18 +330,20 @@ class GitHubService:
 
         full_repo = f"{owner}/{repo}"
 
-        # Idempotency: check if preview already exists
-        if docker_service._db is not None:
-            existing = await docker_service.get_preview_by_pr(pr_number, full_repo)
-            if existing and existing.status == "running":
-                logger.info(
-                    "Preview already running for pr=%d repo=%s, tearing down first",
-                    pr_number,
-                    full_repo,
-                )
-                await self.teardown_preview(
-                    owner, repo, pr_number, docker_service=docker_service
-                )
+        lock = await _get_preview_lock(full_repo, pr_number)
+        async with lock:
+            # Idempotency: check if preview already exists
+            if docker_service._db is not None:
+                existing = await docker_service.get_preview_by_pr(pr_number, full_repo)
+                if existing and existing.status == "running":
+                    logger.info(
+                        "Preview already running for pr=%d repo=%s, tearing down first",
+                        pr_number,
+                        full_repo,
+                    )
+                    await self.teardown_preview(
+                        owner, repo, pr_number, docker_service=docker_service
+                    )
 
         try:
             image_tag = await docker_service.build_image(
@@ -342,8 +357,8 @@ class GitHubService:
                 "ephemeral.preview": "true",
                 "ephemeral.pr": str(pr_number),
                 "traefik.enable": "true",
-                "traefik.http.routers.preview.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
-                "traefik.http.services.preview.loadbalancer.server.port": str(
+                f"traefik.http.routers.preview-{pr_number}.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
+                f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": str(
                     self._settings.default_port
                 ),
             }

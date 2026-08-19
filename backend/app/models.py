@@ -23,6 +23,7 @@ class PreviewEnvironment(Base):
     commit_sha: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(20), default="pending")
     container_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_tag: Mapped[str | None] = mapped_column(String(128), nullable=True)
     url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

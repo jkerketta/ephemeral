@@ -1,0 +1,18 @@
+# Traefik v3 static configuration
+api:
+  dashboard: true
+
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+    network: ephemeral
+
+log:
+  level: INFO
+
+accessLog: {}

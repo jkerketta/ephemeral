@@ -1,0 +1,51 @@
+services:
+  traefik:
+    image: traefik:v3.2
+    container_name: traefik
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+    networks:
+      - ephemeral
+
+  ephemeral:
+    build: ./backend
+    container_name: ephemeral
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral
+    depends_on:
+      - db
+    networks:
+      - ephemeral
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ephemeral.rule=Host(`ephemeral.local`)"
+      - "traefik.http.routers.ephemeral.entrypoints=web"
+      - "traefik.http.services.ephemeral.loadbalancer.server.port=8000"
+
+  db:
+    image: postgres:16-alpine
+    container_name: ephemeral-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ephemeral
+      POSTGRES_PASSWORD: ephemeral
+      POSTGRES_DB: ephemeral
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - ephemeral
+
+networks:
+  ephemeral:
+    driver: bridge
+
+volumes:
+  pgdata:

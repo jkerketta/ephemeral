@@ -1,0 +1,31 @@
+"""Application configuration using Pydantic Settings."""
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    app_version: str = "0.1.0"
+    app_host: str = "0.0.0.0"
+    app_port: int = 8000
+
+    database_url: str = "postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral"
+
+    github_app_id: str = ""
+    github_app_private_key_path: str = "/app/secrets/github-app.pem"
+    github_webhook_secret: str = ""
+
+    docker_host: str = "unix:///var/run/docker.sock"
+
+    traefik_domain: str = "ephemeral.local"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()

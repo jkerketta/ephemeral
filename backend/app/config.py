@@ -17,8 +17,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral"
 
     github_app_id: str = ""
+    github_app_client_id: str = ""
     github_app_private_key_path: str = "/app/secrets/github-app.pem"
     github_webhook_secret: str = ""
+    github_api_base_url: str = "https://api.github.com"
 
     docker_host: str = "unix:///var/run/docker.sock"
 

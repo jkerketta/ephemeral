@@ -42,3 +42,34 @@ class PreviewEnvironmentResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class PRCommentRequest(BaseModel):
+    """Request to post a comment on a pull request."""
+
+    owner: str
+    repo: str
+    pr_number: int
+    body: str
+
+
+class PRCommentResponse(BaseModel):
+    """Response after posting/updating a PR comment."""
+
+    id: int
+    html_url: str
+    body: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class WebhookEvent(BaseModel):
+    """Parsed webhook event with routing information."""
+
+    event_type: str
+    action: str | None = None
+    repository_full_name: str | None = None
+    pr_number: int | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    installation_id: int | None = None

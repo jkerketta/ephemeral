@@ -1,0 +1,466 @@
+"""Unit tests for GitHub service."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.config import Settings
+from app.services.github import (
+    GitHubAPIError,
+    GitHubService,
+    GitHubServiceError,
+    WebhookVerificationError,
+)
+
+
+@pytest.fixture
+def settings(tmp_path: MagicMock) -> Settings:
+    """Create a Settings instance for testing."""
+    key_path = tmp_path / "test-key.pem"
+    key_path.write_text("dummy-key")
+    return Settings(
+        github_app_id="12345",
+        github_app_client_id="Iv1.test123",
+        github_app_private_key_path=str(key_path),
+        github_webhook_secret="test-secret",
+        github_api_base_url="https://api.github.com",
+    )
+
+
+class TestJWTGeneration:
+    """Tests for JWT generation."""
+
+    def test_generate_jwt_returns_token(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """JWT generation should return a valid encoded token."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+        token = service.generate_jwt()
+
+        assert token
+        assert isinstance(token, str)
+        assert len(token.split(".")) == 3  # JWT has 3 parts
+
+    def test_generate_jwt_caches_token(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Subsequent calls should return cached token until near expiry."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+        token1 = service.generate_jwt()
+        token2 = service.generate_jwt()
+
+        assert token1 == token2
+
+    def test_generate_jwt_refreshes_after_expiry(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """JWT should be refreshed after it expires."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        # Generate first token at time T
+        with patch("app.services.github.time") as mock_time:
+            mock_time.time.return_value = 1000000.0
+            token1 = service.generate_jwt()
+
+        # Force expiry and generate second token at time T+1
+        service._jwt_expires_at = 0.0
+        service._jwt_token = None
+        with patch("app.services.github.time") as mock_time:
+            mock_time.time.return_value = 1000001.0
+            token2 = service.generate_jwt()
+
+        assert token1 != token2
+
+    def test_generate_jwt_missing_key_raises(
+        self, settings: Settings, tmp_path: MagicMock
+    ) -> None:
+        """Should raise error when private key file doesn't exist."""
+        settings.github_app_private_key_path = str(tmp_path / "nonexistent.pem")
+        service = GitHubService(settings)
+
+        with pytest.raises(GitHubServiceError, match="Private key not found"):
+            service.generate_jwt()
+
+
+class TestWebhookVerification:
+    """Tests for webhook signature verification."""
+
+    def test_valid_signature_passes(self, settings: Settings) -> None:
+        """A valid HMAC-SHA256 signature should pass verification."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+        expected = hmac.new(
+            b"test-secret", payload, hashlib.sha256
+        ).hexdigest()
+
+        result = service.validate_webhook_signature(
+            payload, f"sha256={expected}"
+        )
+        assert result is True
+
+    def test_invalid_signature_raises(self, settings: Settings) -> None:
+        """An invalid signature should raise WebhookVerificationError."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(payload, "sha256=invalid123")
+
+    def test_missing_signature_header_raises(self, settings: Settings) -> None:
+        """An empty signature header should raise WebhookVerificationError."""
+        service = GitHubService(settings)
+
+        with pytest.raises(WebhookVerificationError, match="Missing signature"):
+            service.validate_webhook_signature(b"payload", "")
+
+    def test_invalid_format_raises(self, settings: Settings) -> None:
+        """A signature without sha256= prefix should raise error."""
+        service = GitHubService(settings)
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature format"):
+            service.validate_webhook_signature(b"payload", "not-a-signature")
+
+
+class TestInstallationToken:
+    """Tests for installation token exchange."""
+
+    @pytest.mark.asyncio
+    async def test_get_installation_token_success(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should exchange JWT for an installation token."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {
+            "token": "ghs_test_token_123",
+            "expires_in": 3600,
+        }
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client.post = AsyncMock(return_value=mock_response)
+
+            token = await service.get_installation_token(42)
+
+            assert token == "ghs_test_token_123"
+
+    @pytest.mark.asyncio
+    async def test_get_installation_token_caches(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Token should be cached and reused until near expiry."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = {
+            "token": "ghs_cached_token",
+            "expires_in": 3600,
+        }
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client.post = AsyncMock(return_value=mock_response)
+
+            token1 = await service.get_installation_token(42)
+            token2 = await service.get_installation_token(42)
+
+            assert token1 == token2
+            # Only one POST call should have been made (cached)
+            assert mock_client.post.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_get_installation_token_api_error(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should raise GitHubAPIError on non-201 response."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        mock_response = MagicMock()
+        mock_response.status_code = 403
+        mock_response.text = "Forbidden"
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client.post = AsyncMock(return_value=mock_response)
+
+            with pytest.raises(GitHubAPIError, match="Failed to get installation token"):
+                await service.get_installation_token(42)
+
+
+class TestPRComments:
+    """Tests for PR comment operations."""
+
+    @pytest.mark.asyncio
+    async def test_post_pr_comment_success(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should post a comment on a PR."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        comment_data = {"id": 1, "body": "Preview ready", "html_url": "https://example.com"}
+        mock_response = MagicMock()
+        mock_response.status_code = 201
+        mock_response.json.return_value = comment_data
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            # Mock the installation lookup
+            install_response = MagicMock()
+            install_response.status_code = 200
+            install_response.json.return_value = {"id": 42}
+
+            # Mock the token exchange
+            token_response = MagicMock()
+            token_response.status_code = 201
+            token_response.json.return_value = {
+                "token": "ghs_comment_token",
+                "expires_in": 3600,
+            }
+
+            # First GET is /repos/.../installation, second POST is token, third POST is comment
+            mock_client.get = AsyncMock(return_value=install_response)
+            mock_client.post = AsyncMock(side_effect=[token_response, mock_response])
+
+            result = await service.post_pr_comment(
+                "owner", "repo", 1, "Preview ready at https://preview.example.com"
+            )
+
+            assert result == comment_data
+
+    @pytest.mark.asyncio
+    async def test_post_pr_comment_api_error(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should raise GitHubAPIError on comment post failure."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        mock_response = MagicMock()
+        mock_response.status_code = 403
+        mock_response.text = "Forbidden"
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            install_response = MagicMock()
+            install_response.status_code = 200
+            install_response.json.return_value = {"id": 42}
+
+            token_response = MagicMock()
+            token_response.status_code = 201
+            token_response.json.return_value = {"token": "ghs_tok", "expires_in": 3600}
+
+            mock_client.get = AsyncMock(return_value=install_response)
+            mock_client.post = AsyncMock(side_effect=[token_response, mock_response])
+
+            with pytest.raises(GitHubAPIError, match="Failed to post comment"):
+                await service.post_pr_comment("owner", "repo", 1, "test")
+
+    @pytest.mark.asyncio
+    async def test_update_pr_comment_success(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should update an existing PR comment."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        comment_data = {"id": 123, "body": "Updated"}
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = comment_data
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            install_response = MagicMock()
+            install_response.status_code = 200
+            install_response.json.return_value = {"id": 42}
+
+            token_response = MagicMock()
+            token_response.status_code = 201
+            token_response.json.return_value = {"token": "ghs_tok", "expires_in": 3600}
+
+            mock_client.get = AsyncMock(return_value=install_response)
+            mock_client.post = AsyncMock(return_value=token_response)
+            mock_client.patch = AsyncMock(return_value=mock_response)
+
+            result = await service.update_pr_comment("owner", "repo", 123, "Updated body")
+
+            assert result == comment_data
+
+
+class TestPreviewLifecycleStubs:
+    """Tests for Phase 3 stub methods."""
+
+    @pytest.mark.asyncio
+    async def test_create_preview_returns_pending(
+        self, settings: Settings
+    ) -> None:
+        """create_preview should return pending status."""
+        service = GitHubService(settings)
+        result = await service.create_preview("owner", "repo", 1, "main", "abc123")
+        assert result["status"] == "pending"
+        assert "Phase 3" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_teardown_preview_returns_pending(
+        self, settings: Settings
+    ) -> None:
+        """teardown_preview should return pending status."""
+        service = GitHubService(settings)
+        result = await service.teardown_preview("preview-123")
+        assert result["status"] == "pending"
+        assert "Phase 3" in result["message"]
+
+
+class TestPRDetails:
+    """Tests for PR details and commit status."""
+
+    @pytest.mark.asyncio
+    async def test_get_pr_details_success(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should fetch PR details from GitHub API."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        pr_data = {"number": 42, "title": "Test PR", "state": "open"}
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            install_response = MagicMock()
+            install_response.status_code = 200
+            install_response.json.return_value = {"id": 42}
+
+            token_response = MagicMock()
+            token_response.status_code = 201
+            token_response.json.return_value = {"token": "ghs_tok", "expires_in": 3600}
+
+            pr_response = MagicMock()
+            pr_response.status_code = 200
+            pr_response.json.return_value = pr_data
+
+            mock_client.get = AsyncMock(
+                side_effect=[install_response, pr_response]
+            )
+            mock_client.post = AsyncMock(return_value=token_response)
+
+            result = await service.get_pr_details("owner", "repo", 42)
+            assert result == pr_data
+
+    @pytest.mark.asyncio
+    async def test_create_commit_status_success(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Should create a commit status on GitHub."""
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        service = GitHubService(settings)
+
+        with patch("app.services.github.httpx.AsyncClient") as mock_client_cls:
+            mock_client = AsyncMock()
+            mock_client_cls.return_value.__aenter__ = AsyncMock(
+                return_value=mock_client
+            )
+            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            install_response = MagicMock()
+            install_response.status_code = 200
+            install_count = [0]
+            def mock_get_install(*args, **kwargs):
+                install_count[0] += 1
+                if install_count[0] == 1:
+                    return install_response
+                return pr_response
+
+            token_response = MagicMock()
+            token_response.status_code = 201
+            token_response.json.return_value = {"token": "ghs_tok", "expires_in": 3600}
+
+            status_response = MagicMock()
+            status_response.status_code = 201
+
+            mock_client.get = AsyncMock(return_value=install_response)
+            mock_client.post = AsyncMock(side_effect=[token_response, status_response])
+
+            # Should not raise
+            await service.create_commit_status(
+                "owner", "repo", "abc123", "success", "Preview ready"
+            )

@@ -357,27 +357,105 @@ class TestPRComments:
 
 
 class TestPreviewLifecycleStubs:
-    """Tests for Phase 3 stub methods."""
+    """Tests for Phase 3 preview lifecycle methods."""
 
     @pytest.mark.asyncio
-    async def test_create_preview_returns_pending(
+    async def test_create_preview_builds_and_starts_container(
         self, settings: Settings
     ) -> None:
-        """create_preview should return pending status."""
+        """create_preview should build image, start container, and post comment."""
         service = GitHubService(settings)
-        result = await service.create_preview("owner", "repo", 1, "main", "abc123")
-        assert result["status"] == "pending"
-        assert "Phase 3" in result["message"]
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
+        mock_docker._ensure_network = AsyncMock()
+        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner",
+                "repo",
+                42,
+                "feature/test",
+                "abc123",
+                docker_service=mock_docker,
+            )
+
+            assert result["status"] == "created"
+            assert "preview_url" in result
+            assert result["container_id"] == "container-abc-123"
+            mock_docker.build_image.assert_called_once()
+            mock_docker.start_container.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_teardown_preview_returns_pending(
+    async def test_create_preview_handles_build_failure(
         self, settings: Settings
     ) -> None:
-        """teardown_preview should return pending status."""
+        """create_preview should handle Docker build errors gracefully."""
+        from app.services.docker import DockerServiceError
+
         service = GitHubService(settings)
-        result = await service.teardown_preview("preview-123")
-        assert result["status"] == "pending"
-        assert "Phase 3" in result["message"]
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(
+            side_effect=DockerServiceError("Build failed")
+        )
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner", "repo", 42, "main", "abc123", docker_service=mock_docker
+            )
+
+            assert result["status"] == "failed"
+
+    @pytest.mark.asyncio
+    async def test_teardown_preview_stops_container(
+        self, settings: Settings
+    ) -> None:
+        """teardown_preview should stop container and delete DB record."""
+        service = GitHubService(settings)
+
+        mock_record = MagicMock()
+        mock_record.container_id = "container-abc-123"
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=mock_record)
+        mock_docker.stop_container = AsyncMock()
+        mock_docker.delete_preview_record = AsyncMock()
+
+        result = await service.teardown_preview(
+            "owner", "repo", 42, docker_service=mock_docker
+        )
+
+        assert result["status"] == "torn_down"
+        mock_docker.stop_container.assert_called_once_with("container-abc-123")
+        mock_docker.delete_preview_record.assert_called_once_with(42, "owner/repo")
+
+    @pytest.mark.asyncio
+    async def test_teardown_preview_no_record(self, settings: Settings) -> None:
+        """teardown_preview should handle missing record gracefully."""
+        service = GitHubService(settings)
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
+        mock_docker.delete_preview_record = AsyncMock()
+
+        result = await service.teardown_preview(
+            "owner", "repo", 99, docker_service=mock_docker
+        )
+
+        assert result["status"] == "torn_down"
+        mock_docker.stop_container.assert_not_called()
 
 
 class TestPRDetails:

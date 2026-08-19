@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import re
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import jwt
 
 from app.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class GitHubServiceError(Exception):
@@ -285,29 +290,164 @@ class GitHubService:
             installation_id = response.json()["id"]
         return await self.get_installation_token(installation_id)
 
-    # --- Preview lifecycle stubs (Phase 3) ---
+    # --- Preview lifecycle (Phase 3) ---
 
     async def create_preview(
-        self, owner: str, repo: str, pr_number: int, branch: str, commit_sha: str
-    ) -> dict:
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        branch: str,
+        commit_sha: str,
+        *,
+        docker_service: Any | None = None,
+    ) -> dict[str, str]:
         """Create a preview environment for a PR.
 
-        Phase 3 will implement Docker container creation.
+        Builds a Docker image from the PR branch, starts a container
+        with Traefik labels, and tracks state in the database.
         """
-        return {
-            "status": "pending",
-            "message": "Preview creation will be implemented in Phase 3",
-        }
+        from app.services.docker import (
+            DockerService,
+            DockerServiceError,
+        )
 
-    async def teardown_preview(self, preview_id: str) -> dict:
+        if docker_service is None:
+            docker_service = DockerService(db_session=None)
+
+        full_repo = f"{owner}/{repo}"
+
+        # Idempotency: check if preview already exists
+        if docker_service._db is not None:
+            existing = await docker_service.get_preview_by_pr(pr_number, full_repo)
+            if existing and existing.status == "running":
+                logger.info(
+                    "Preview already running for pr=%d repo=%s, tearing down first",
+                    pr_number,
+                    full_repo,
+                )
+                await self.teardown_preview(
+                    owner, repo, pr_number, docker_service=docker_service
+                )
+
+        try:
+            image_tag = await docker_service.build_image(
+                f"https://github.com/{full_repo}.git", branch, commit_sha
+            )
+
+            await docker_service._ensure_network()
+
+            container_name = f"ephemeral-pr-{pr_number}-{_safe_name(repo)}"
+            traefik_labels = {
+                "ephemeral.preview": "true",
+                "ephemeral.pr": str(pr_number),
+                "traefik.enable": "true",
+                "traefik.http.routers.preview.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
+                "traefik.http.services.preview.loadbalancer.server.port": str(
+                    self._settings.default_port
+                ),
+            }
+
+            container_id = await docker_service.start_container(
+                image_tag, container_name, traefik_labels, pr_number=pr_number
+            )
+
+            preview_url = f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+
+            # Persist to DB
+            if docker_service._db is not None:
+                await docker_service.create_preview_record(
+                    pr_number=pr_number,
+                    repo=full_repo,
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    container_id=container_id,
+                    image_tag=image_tag,
+                    preview_url=preview_url,
+                )
+
+            await self.create_commit_status(
+                owner,
+                repo,
+                commit_sha,
+                "success",
+                f"Preview ready at {preview_url}",
+                target_url=preview_url,
+            )
+
+            await self.post_pr_comment(
+                owner,
+                repo,
+                pr_number,
+                f"🚀 **Preview environment ready!**\n\n"
+                f"🔗 {preview_url}\n\n"
+                f"Container: `{container_id[:12]}`",
+            )
+
+            return {
+                "status": "created",
+                "preview_url": preview_url,
+                "container_id": container_id,
+            }
+
+        except DockerServiceError as exc:
+            logger.error("Failed to create preview for pr=%d: %s", pr_number, exc)
+
+            if docker_service._db is not None:
+                await docker_service.update_preview_status(
+                    pr_number, full_repo, "failed"
+                )
+
+            await self.create_commit_status(
+                owner, repo, commit_sha, "failure", "Preview creation failed"
+            )
+
+            await self.post_pr_comment(
+                owner, repo, pr_number,
+                "⚠️ **Preview environment creation failed.**\n\n"
+                "Please check the server logs for details.",
+            )
+
+            return {"status": "failed", "message": "Preview creation failed"}
+
+    async def teardown_preview(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        docker_service: Any | None = None,
+    ) -> dict[str, str]:
         """Tear down a preview environment.
 
-        Phase 3 will implement Docker container cleanup.
+        Stops and removes the Docker container, then removes the DB record.
         """
-        return {
-            "status": "pending",
-            "message": "Preview teardown will be implemented in Phase 3",
-        }
+        from app.services.docker import DockerServiceError
+
+        if docker_service is None:
+            docker_service = DockerService(db_session=None)
+
+        full_repo = f"{owner}/{repo}"
+
+        try:
+            if docker_service._db is not None:
+                record = await docker_service.get_preview_by_pr(
+                    pr_number, full_repo
+                )
+            else:
+                record = None
+
+            if record and record.container_id:
+                await docker_service.stop_container(record.container_id)
+
+            if docker_service._db is not None:
+                await docker_service.delete_preview_record(pr_number, full_repo)
+
+            return {"status": "torn_down", "message": "Preview environment removed"}
+
+        except DockerServiceError as exc:
+            logger.error("Failed to teardown preview for pr=%d: %s", pr_number, exc)
+            return {"status": "failed", "message": "Preview teardown failed"}
 
 
 class _CachedToken:
@@ -318,3 +458,8 @@ class _CachedToken:
     def __init__(self, token: str, expires_at: float) -> None:
         self.token = token
         self.expires_at = expires_at
+
+
+def _safe_name(value: str) -> str:
+    """Sanitize a string for use as a Docker container name."""
+    return re.sub(r"[^a-zA-Z0-9-]", "", value)[:64]

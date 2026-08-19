@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.routers.webhook import parse_webhook_event, router
+from app.routers.webhook import handle_pull_request, parse_webhook_event, router
+from app.schemas import WebhookEvent
 
 
 @pytest.fixture
@@ -85,22 +87,28 @@ class TestWebhookEndpoint:
         self, client: TestClient, webhook_secret: bytes
     ) -> None:
         """A valid signed webhook should return 200."""
-        payload = b'{"action": "opened", "pull_request": {"number": 1, "head": {"ref": "main", "sha": "abc"}, "repository": {"full_name": "o/r"}}}'
+        payload = b'{"action": "opened", "pull_request": {"number": 1, "head": {"ref": "main", "sha": "abc"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
-        response = client.post(
-            "/webhook",
-            content=payload,
-            headers={
-                "X-GitHub-Event": "pull_request",
-                "X-Hub-Signature-256": f"sha256={sig}",
-                "Content-Type": "application/json",
-            },
-        )
+        mock_result = {"status": "created", "message": "Preview created"}
+        with patch(
+            "app.routers.webhook.handle_pull_request",
+            return_value=mock_result,
+        ) as mock_handler:
+            response = client.post(
+                "/webhook",
+                content=payload,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": f"sha256={sig}",
+                    "Content-Type": "application/json",
+                },
+            )
+            mock_handler.assert_called_once()
 
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "processed"
+        assert data["status"] == "created"
         assert data["event_type"] == "pull_request"
 
     def test_invalid_signature_returns_401(
@@ -142,41 +150,53 @@ class TestWebhookEndpoint:
         self, client: TestClient, webhook_secret: bytes
     ) -> None:
         """Should handle pull_request synchronize events."""
-        payload = b'{"action": "synchronize", "pull_request": {"number": 5, "head": {"ref": "feat", "sha": "def"}, "repository": {"full_name": "o/r"}}}'
+        payload = b'{"action": "synchronize", "pull_request": {"number": 5, "head": {"ref": "feat", "sha": "def"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
-        response = client.post(
-            "/webhook",
-            content=payload,
-            headers={
-                "X-GitHub-Event": "pull_request",
-                "X-Hub-Signature-256": f"sha256={sig}",
-                "Content-Type": "application/json",
-            },
-        )
+        mock_result = {"status": "created", "message": "Preview recreated"}
+        with patch(
+            "app.routers.webhook.handle_pull_request",
+            return_value=mock_result,
+        ) as mock_handler:
+            response = client.post(
+                "/webhook",
+                content=payload,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": f"sha256={sig}",
+                    "Content-Type": "application/json",
+                },
+            )
+            mock_handler.assert_called_once()
 
         assert response.status_code == 200
-        assert response.json()["message"] == "Preview update queued"
+        assert response.json()["status"] == "created"
 
     def test_pr_closed_event(
         self, client: TestClient, webhook_secret: bytes
     ) -> None:
         """Should handle pull_request closed events."""
-        payload = b'{"action": "closed", "pull_request": {"number": 3, "head": {"ref": "fix", "sha": "ghi"}, "repository": {"full_name": "o/r"}}}'
+        payload = b'{"action": "closed", "pull_request": {"number": 3, "head": {"ref": "fix", "sha": "ghi"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
-        response = client.post(
-            "/webhook",
-            content=payload,
-            headers={
-                "X-GitHub-Event": "pull_request",
-                "X-Hub-Signature-256": f"sha256={sig}",
-                "Content-Type": "application/json",
-            },
-        )
+        mock_result = {"status": "torn_down", "message": "Preview removed"}
+        with patch(
+            "app.routers.webhook.handle_pull_request",
+            return_value=mock_result,
+        ) as mock_handler:
+            response = client.post(
+                "/webhook",
+                content=payload,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": f"sha256={sig}",
+                    "Content-Type": "application/json",
+                },
+            )
+            mock_handler.assert_called_once()
 
         assert response.status_code == 200
-        assert response.json()["message"] == "Preview teardown queued"
+        assert response.json()["status"] == "torn_down"
 
     def test_installation_created_event(
         self, client: TestClient, webhook_secret: bytes
@@ -217,3 +237,108 @@ class TestWebhookEndpoint:
 
         assert response.status_code == 200
         assert response.json()["status"] == "ignored"
+
+
+class TestHandlePullRequest:
+    """Tests for the handle_pull_request handler function."""
+
+    @pytest.mark.asyncio
+    async def test_opened_action_creates_preview(self) -> None:
+        """Should create preview on PR opened."""
+        event = WebhookEvent(
+            event_type="pull_request",
+            action="opened",
+            repository_full_name="owner/repo",
+            pr_number=42,
+            branch="feature/test",
+            commit_sha="abc123",
+        )
+
+        mock_docker_service = MagicMock()
+        mock_docker_service._db = MagicMock()
+        mock_docker_service.get_preview_by_pr = AsyncMock(return_value=None)
+
+        mock_github_service = MagicMock()
+        mock_github_service.create_preview = AsyncMock(
+            return_value={"status": "created", "preview_url": "https://pr-42.test"}
+        )
+
+        with (
+            patch("app.routers.webhook.get_github_service", return_value=mock_github_service),
+            patch("app.routers.webhook.async_session") as mock_session_ctx,
+            patch("app.routers.webhook.DockerService", return_value=mock_docker_service),
+        ):
+            mock_session = AsyncMock()
+            mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await handle_pull_request(event)
+
+            assert result["status"] == "created"
+            mock_github_service.create_preview.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_closed_action_tears_down_preview(self) -> None:
+        """Should teardown preview on PR closed."""
+        event = WebhookEvent(
+            event_type="pull_request",
+            action="closed",
+            repository_full_name="owner/repo",
+            pr_number=42,
+            branch="feature/test",
+            commit_sha="abc123",
+        )
+
+        mock_docker_service = MagicMock()
+        mock_docker_service._db = MagicMock()
+
+        mock_github_service = MagicMock()
+        mock_github_service.teardown_preview = AsyncMock(
+            return_value={"status": "torn_down", "message": "Removed"}
+        )
+
+        with (
+            patch("app.routers.webhook.get_github_service", return_value=mock_github_service),
+            patch("app.routers.webhook.async_session") as mock_session_ctx,
+            patch("app.routers.webhook.DockerService", return_value=mock_docker_service),
+        ):
+            mock_session = AsyncMock()
+            mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            result = await handle_pull_request(event)
+
+            assert result["status"] == "torn_down"
+            mock_github_service.teardown_preview.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_missing_data_returns_ignored(self) -> None:
+        """Should return ignored when required data is missing."""
+        event = WebhookEvent(
+            event_type="pull_request",
+            action="opened",
+            repository_full_name=None,
+            pr_number=None,
+        )
+
+        result = await handle_pull_request(event)
+
+        assert result["status"] == "ignored"
+        assert "Missing required PR data" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_unhandled_action_returns_ignored(self) -> None:
+        """Should return ignored for unhandled PR actions."""
+        event = WebhookEvent(
+            event_type="pull_request",
+            action="labeled",
+            repository_full_name="owner/repo",
+            pr_number=42,
+            branch="main",
+            commit_sha="abc",
+        )
+
+        result = await handle_pull_request(event)
+
+        assert result["status"] == "ignored"
+        assert "Unhandled PR action" in result["message"]

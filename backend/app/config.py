@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     docker_host: str = "unix:///var/run/docker.sock"
 
     traefik_domain: str = "ephemeral.local"
+    default_port: int = 3000
 
 
 @lru_cache

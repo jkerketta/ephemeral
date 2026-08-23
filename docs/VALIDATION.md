@@ -103,8 +103,20 @@ statically or deferred to §"Requires live host".
 | 1.8 landing page offline render | ✅ | `file://` in Chrome, zero console errors; copy button copies bare command (see notes below) |
 | 1.9 version = 1.0.0 | ✅ | `backend/app/config.py` default and `.env.example` |
 
-**Test suite:** `pytest --cov=app` — record of this run:
-<!-- RESULTS_PLACEHOLDER -->
+**Test suite:** `pytest --cov=app` — 104 passed in 6.85s, coverage **90%**
+(701 statements, 67 missed). Per-module: config 100%, models 100%,
+schemas 100%, database 90%, services/docker 94%, services/github 92%,
+routers/webhook 89%. (`app/main.py` / `routers/health.py` report 0% because
+the ASGI app object is only exercised via the live-host steps; the health
+handler itself is covered through router tests.)
+
+**Landing page:** opened `frontend/index.html` over `file://` in Chrome.
+Console: zero messages. Accessibility snapshot renders all sections. Clicking
+the copy button wrote exactly
+`git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh`
+to the clipboard (verified by intercepting `navigator.clipboard.writeText`)
+and flipped the label to "Copied!". The copied string matches README §Quick
+start and the usage header of `installer/install.sh` verbatim.
 
 ### Requires live host (operator checklist)
 

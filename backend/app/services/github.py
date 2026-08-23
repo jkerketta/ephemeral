@@ -337,93 +337,99 @@ class GitHubService:
                 existing = await docker_service.get_preview_by_pr(pr_number, full_repo)
                 if existing and existing.status == "running":
                     logger.info(
-                        "Preview already running for pr=%d repo=%s, tearing down first",
+                        "Preview already running for pr=%d repo=%s, skipping duplicate",
                         pr_number,
                         full_repo,
                     )
-                    await self.teardown_preview(
-                        owner, repo, pr_number, docker_service=docker_service
+                    preview_url = (
+                        existing.preview_url
+                        or f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+                    )
+                    return {
+                        "status": "created",
+                        "preview_url": preview_url,
+                        "container_id": existing.container_id,
+                    }
+
+            try:
+                image_tag = await docker_service.build_image(
+                    f"https://github.com/{full_repo}.git", branch, commit_sha
+                )
+
+                await docker_service._ensure_network()
+
+                container_name = f"ephemeral-pr-{pr_number}-{_safe_name(repo)}"
+                traefik_labels = {
+                    "ephemeral.preview": "true",
+                    "ephemeral.pr": str(pr_number),
+                    "traefik.enable": "true",
+                    f"traefik.http.routers.preview-{pr_number}.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
+                    f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": str(
+                        self._settings.default_port
+                    ),
+                }
+
+                container_id = await docker_service.start_container(
+                    image_tag, container_name, traefik_labels, pr_number=pr_number
+                )
+
+                preview_url = f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+
+                # Persist to DB
+                if docker_service._db is not None:
+                    await docker_service.create_preview_record(
+                        pr_number=pr_number,
+                        repo=full_repo,
+                        branch=branch,
+                        commit_sha=commit_sha,
+                        container_id=container_id,
+                        image_tag=image_tag,
+                        preview_url=preview_url,
                     )
 
-        try:
-            image_tag = await docker_service.build_image(
-                f"https://github.com/{full_repo}.git", branch, commit_sha
-            )
-
-            await docker_service._ensure_network()
-
-            container_name = f"ephemeral-pr-{pr_number}-{_safe_name(repo)}"
-            traefik_labels = {
-                "ephemeral.preview": "true",
-                "ephemeral.pr": str(pr_number),
-                "traefik.enable": "true",
-                f"traefik.http.routers.preview-{pr_number}.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
-                f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": str(
-                    self._settings.default_port
-                ),
-            }
-
-            container_id = await docker_service.start_container(
-                image_tag, container_name, traefik_labels, pr_number=pr_number
-            )
-
-            preview_url = f"https://pr-{pr_number}.{self._settings.traefik_domain}"
-
-            # Persist to DB
-            if docker_service._db is not None:
-                await docker_service.create_preview_record(
-                    pr_number=pr_number,
-                    repo=full_repo,
-                    branch=branch,
-                    commit_sha=commit_sha,
-                    container_id=container_id,
-                    image_tag=image_tag,
-                    preview_url=preview_url,
+                await self.create_commit_status(
+                    owner,
+                    repo,
+                    commit_sha,
+                    "success",
+                    f"Preview ready at {preview_url}",
+                    target_url=preview_url,
                 )
 
-            await self.create_commit_status(
-                owner,
-                repo,
-                commit_sha,
-                "success",
-                f"Preview ready at {preview_url}",
-                target_url=preview_url,
-            )
-
-            await self.post_pr_comment(
-                owner,
-                repo,
-                pr_number,
-                f"🚀 **Preview environment ready!**\n\n"
-                f"🔗 {preview_url}\n\n"
-                f"Container: `{container_id[:12]}`",
-            )
-
-            return {
-                "status": "created",
-                "preview_url": preview_url,
-                "container_id": container_id,
-            }
-
-        except DockerServiceError as exc:
-            logger.error("Failed to create preview for pr=%d: %s", pr_number, exc)
-
-            if docker_service._db is not None:
-                await docker_service.update_preview_status(
-                    pr_number, full_repo, "failed"
+                await self.post_pr_comment(
+                    owner,
+                    repo,
+                    pr_number,
+                    f"🚀 **Preview environment ready!**\n\n"
+                    f"🔗 {preview_url}\n\n"
+                    f"Container: `{container_id[:12]}`",
                 )
 
-            await self.create_commit_status(
-                owner, repo, commit_sha, "failure", "Preview creation failed"
-            )
+                return {
+                    "status": "created",
+                    "preview_url": preview_url,
+                    "container_id": container_id,
+                }
 
-            await self.post_pr_comment(
-                owner, repo, pr_number,
-                "⚠️ **Preview environment creation failed.**\n\n"
-                "Please check the server logs for details.",
-            )
+            except DockerServiceError as exc:
+                logger.error("Failed to create preview for pr=%d: %s", pr_number, exc)
 
-            return {"status": "failed", "message": "Preview creation failed"}
+                if docker_service._db is not None:
+                    await docker_service.update_preview_status(
+                        pr_number, full_repo, "failed"
+                    )
+
+                await self.create_commit_status(
+                    owner, repo, commit_sha, "failure", "Preview creation failed"
+                )
+
+                await self.post_pr_comment(
+                    owner, repo, pr_number,
+                    "⚠️ **Preview environment creation failed.**\n\n"
+                    "Please check the server logs for details.",
+                )
+
+                return {"status": "failed", "message": "Preview creation failed"}
 
     async def teardown_preview(
         self,

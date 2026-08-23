@@ -500,26 +500,49 @@ class TestConcurrencyGuard:
 
     @pytest.mark.asyncio
     async def test_concurrent_create_preview_serialized(self, settings: Settings) -> None:
-        """Two concurrent create_preview calls for the same PR should be serialized."""
+        """Two concurrent create_preview calls for the same PR with a DB should
+        produce exactly one container and one DB record."""
         import asyncio
 
         service = GitHubService(settings)
 
-        call_order: list[str] = []
+        state = {"record_exists": False}
 
-        async def fake_build(*args, **kwargs):
-            call_order.append("build")
+        # Every mocked I/O boundary yields to the event loop (simulating real
+        # DB/Docker round-trips) so the second coroutine actually runs its
+        # pre-check while the first is mid-create. Without these yields, each
+        # coroutine runs start-to-finish before the other starts, and the test
+        # passes even when the per-PR lock is broken.
+        async def fake_get_preview_by_pr(pr_number, repo):
+            await asyncio.sleep(0)
+            if state["record_exists"]:
+                mock = MagicMock()
+                mock.status = "running"
+                return mock
+            return None
+
+        async def fake_create_preview_record(**kwargs):
+            await asyncio.sleep(0)
+            state["record_exists"] = True
+
+        async def fake_build_image(*args, **kwargs):
+            await asyncio.sleep(0)
             return "ephemeral-preview:abc123"
 
-        async def fake_start(*args, **kwargs):
-            call_order.append("start")
+        async def fake_ensure_network():
+            await asyncio.sleep(0)
+
+        async def fake_start_container(*args, **kwargs):
+            await asyncio.sleep(0)
             return "container-abc-123"
 
         mock_docker = MagicMock()
-        mock_docker._db = None
-        mock_docker.build_image = AsyncMock(side_effect=fake_build)
-        mock_docker._ensure_network = AsyncMock()
-        mock_docker.start_container = AsyncMock(side_effect=fake_start)
+        mock_docker._db = MagicMock()  # truthy — activates idempotency path
+        mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
+        mock_docker.create_preview_record = AsyncMock(side_effect=fake_create_preview_record)
+        mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
+        mock_docker._ensure_network = AsyncMock(side_effect=fake_ensure_network)
+        mock_docker.start_container = AsyncMock(side_effect=fake_start_container)
 
         with (
             patch.object(service, "post_pr_comment", new_callable=AsyncMock),
@@ -530,11 +553,12 @@ class TestConcurrencyGuard:
                 service.create_preview("owner", "repo", 42, "main", "sha2", docker_service=mock_docker),
             )
 
-        assert len(call_order) == 4
-        assert call_order[0] == "build"
-        assert call_order[1] == "start"
-        assert call_order[2] == "build"
-        assert call_order[3] == "start"
+        assert mock_docker.start_container.call_count == 1, (
+            f"Expected 1 container start, got {mock_docker.start_container.call_count}"
+        )
+        assert mock_docker.create_preview_record.call_count == 1, (
+            f"Expected 1 DB record, got {mock_docker.create_preview_record.call_count}"
+        )
 
     @pytest.mark.asyncio
     async def test_different_prs_get_different_locks(self, settings: Settings) -> None:

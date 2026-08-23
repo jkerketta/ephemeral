@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ from app.models import PreviewEnvironment
 logger = logging.getLogger(__name__)
 
 NETWORK_NAME = "ephemeral"
+COMPOSE_FILE = "docker-compose.yml"
+COMPOSE_TIMEOUT = 600
 
 
 class DockerServiceError(Exception):
@@ -69,6 +72,77 @@ class DockerService:
                 logger.info("Created network '%s'", NETWORK_NAME)
 
         await asyncio.get_running_loop().run_in_executor(None, _create)
+
+    # --- Docker Compose stack support (Phase 4) ---
+
+    def has_compose(self, repo_path: Path) -> bool:
+        """Return True when the repo contains a docker-compose.yml file."""
+        return (Path(repo_path) / COMPOSE_FILE).is_file()
+
+    def compose_up(self, project: str, repo_path: Path) -> list[str]:
+        """Bring up a Compose stack. Runs in thread pool.
+
+        Runs ``docker compose -p <project> up -d --build`` inside
+        ``repo_path``, then returns the stack's container IDs.
+        """
+        up_cmd = ["docker", "compose", "-p", project, "up", "-d", "--build"]
+        try:
+            subprocess.run(
+                up_cmd,
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                timeout=COMPOSE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose up for project '{project}' timed out "
+                f"after {COMPOSE_TIMEOUT}s"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose up failed for project '{project}': {stderr.strip()}"
+            ) from exc
+
+        ps_cmd = ["docker", "compose", "-p", project, "ps", "-q"]
+        result = subprocess.run(
+            ps_cmd,
+            cwd=repo_path,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        container_ids = [
+            line.strip()
+            for line in result.stdout.decode().splitlines()
+            if line.strip()
+        ]
+        logger.info(
+            "Compose project '%s' up with %d containers", project, len(container_ids)
+        )
+        return container_ids
+
+    def compose_down(self, project: str) -> None:
+        """Tear down a Compose stack including volumes. Runs in thread pool."""
+        down_cmd = ["docker", "compose", "-p", project, "down", "-v"]
+        try:
+            subprocess.run(
+                down_cmd,
+                check=True,
+                capture_output=True,
+                timeout=COMPOSE_TIMEOUT,
+            )
+            logger.info("Compose project '%s' torn down with volumes", project)
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose down for project '{project}' timed out"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose down failed for project '{project}': {stderr.strip()}"
+            ) from exc
 
     def _build_image_sync(self, repository: str, branch: str, commit_sha: str) -> str:
         """Clone a repo and build a Docker image. Runs in thread pool."""

@@ -12,11 +12,15 @@ import pytest
 @pytest.fixture(autouse=True)
 def _set_test_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
     """Set required environment variables for tests."""
+    from app.config import get_settings
+
+    get_settings.cache_clear()
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_CLIENT_ID", "Iv1.test123")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-hmac")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "/tmp/test-key.pem")
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///test.db")
+    get_settings.cache_clear()
     yield
 
 

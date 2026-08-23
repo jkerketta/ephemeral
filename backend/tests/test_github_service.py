@@ -15,6 +15,7 @@ from app.services.github import (
     GitHubService,
     GitHubServiceError,
     WebhookVerificationError,
+    _get_preview_lock,
 )
 
 
@@ -357,27 +358,255 @@ class TestPRComments:
 
 
 class TestPreviewLifecycleStubs:
-    """Tests for Phase 3 stub methods."""
+    """Tests for Phase 3 preview lifecycle methods."""
 
     @pytest.mark.asyncio
-    async def test_create_preview_returns_pending(
+    async def test_create_preview_builds_and_starts_container(
         self, settings: Settings
     ) -> None:
-        """create_preview should return pending status."""
+        """create_preview should build image, start container, and post comment."""
         service = GitHubService(settings)
-        result = await service.create_preview("owner", "repo", 1, "main", "abc123")
-        assert result["status"] == "pending"
-        assert "Phase 3" in result["message"]
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
+        mock_docker._ensure_network = AsyncMock()
+        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner",
+                "repo",
+                42,
+                "feature/test",
+                "abc123",
+                docker_service=mock_docker,
+            )
+
+            assert result["status"] == "created"
+            assert "preview_url" in result
+            assert result["container_id"] == "container-abc-123"
+            mock_docker.build_image.assert_called_once()
+            mock_docker.start_container.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_teardown_preview_returns_pending(
+    async def test_create_preview_handles_build_failure(
         self, settings: Settings
     ) -> None:
-        """teardown_preview should return pending status."""
+        """create_preview should handle Docker build errors gracefully."""
+        from app.services.docker import DockerServiceError
+
         service = GitHubService(settings)
-        result = await service.teardown_preview("preview-123")
-        assert result["status"] == "pending"
-        assert "Phase 3" in result["message"]
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(
+            side_effect=DockerServiceError("Build failed")
+        )
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner", "repo", 42, "main", "abc123", docker_service=mock_docker
+            )
+
+            assert result["status"] == "failed"
+
+    @pytest.mark.asyncio
+    async def test_teardown_preview_stops_container(
+        self, settings: Settings
+    ) -> None:
+        """teardown_preview should stop container and delete DB record."""
+        service = GitHubService(settings)
+
+        mock_record = MagicMock()
+        mock_record.container_id = "container-abc-123"
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=mock_record)
+        mock_docker.stop_container = AsyncMock()
+        mock_docker.delete_preview_record = AsyncMock()
+
+        result = await service.teardown_preview(
+            "owner", "repo", 42, docker_service=mock_docker
+        )
+
+        assert result["status"] == "torn_down"
+        mock_docker.stop_container.assert_called_once_with("container-abc-123")
+        mock_docker.delete_preview_record.assert_called_once_with(42, "owner/repo")
+
+    @pytest.mark.asyncio
+    async def test_teardown_preview_no_record(self, settings: Settings) -> None:
+        """teardown_preview should handle missing record gracefully."""
+        service = GitHubService(settings)
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
+        mock_docker.delete_preview_record = AsyncMock()
+
+        result = await service.teardown_preview(
+            "owner", "repo", 99, docker_service=mock_docker
+        )
+
+        assert result["status"] == "torn_down"
+        mock_docker.stop_container.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_traefik_labels_are_per_pr(self, settings: Settings) -> None:
+        """Traefik labels must be namespaced per PR to allow concurrent previews."""
+        service = GitHubService(settings)
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
+        mock_docker._ensure_network = AsyncMock()
+        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            await service.create_preview(
+                "owner", "repo", 10, "feature/a", "sha10",
+                docker_service=mock_docker,
+            )
+            labels_pr10 = mock_docker.start_container.call_args[0][2]
+
+            mock_docker.start_container.reset_mock()
+
+            await service.create_preview(
+                "owner", "repo", 20, "feature/b", "sha20",
+                docker_service=mock_docker,
+            )
+            labels_pr20 = mock_docker.start_container.call_args[0][2]
+
+        assert "traefik.http.routers.preview-10.rule" in labels_pr10
+        assert "traefik.http.services.preview-10.loadbalancer.server.port" in labels_pr10
+        assert "traefik.http.routers.preview-20.rule" in labels_pr20
+        assert "traefik.http.services.preview-20.loadbalancer.server.port" in labels_pr20
+        assert "traefik.http.routers.preview.rule" not in labels_pr10
+        assert "traefik.http.routers.preview.rule" not in labels_pr20
+
+
+class TestConcurrencyGuard:
+    """Tests for the per-PR asyncio lock idempotency guard."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_create_preview_serialized(self, settings: Settings) -> None:
+        """Two concurrent create_preview calls for the same PR with a DB should
+        produce exactly one container and one DB record."""
+        import asyncio
+
+        service = GitHubService(settings)
+
+        state = {"record_exists": False}
+
+        # Every mocked I/O boundary yields to the event loop (simulating real
+        # DB/Docker round-trips) so the second coroutine actually runs its
+        # pre-check while the first is mid-create. Without these yields, each
+        # coroutine runs start-to-finish before the other starts, and the test
+        # passes even when the per-PR lock is broken.
+        async def fake_get_preview_by_pr(pr_number, repo):
+            await asyncio.sleep(0)
+            if state["record_exists"]:
+                mock = MagicMock()
+                mock.status = "running"
+                return mock
+            return None
+
+        async def fake_create_preview_record(**kwargs):
+            await asyncio.sleep(0)
+            state["record_exists"] = True
+
+        async def fake_build_image(*args, **kwargs):
+            await asyncio.sleep(0)
+            return "ephemeral-preview:abc123"
+
+        async def fake_ensure_network():
+            await asyncio.sleep(0)
+
+        async def fake_start_container(*args, **kwargs):
+            await asyncio.sleep(0)
+            return "container-abc-123"
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()  # truthy — activates idempotency path
+        mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
+        mock_docker.create_preview_record = AsyncMock(side_effect=fake_create_preview_record)
+        mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
+        mock_docker._ensure_network = AsyncMock(side_effect=fake_ensure_network)
+        mock_docker.start_container = AsyncMock(side_effect=fake_start_container)
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            await asyncio.gather(
+                service.create_preview("owner", "repo", 42, "main", "sha1", docker_service=mock_docker),
+                service.create_preview("owner", "repo", 42, "main", "sha2", docker_service=mock_docker),
+            )
+
+        assert mock_docker.start_container.call_count == 1, (
+            f"Expected 1 container start, got {mock_docker.start_container.call_count}"
+        )
+        assert mock_docker.create_preview_record.call_count == 1, (
+            f"Expected 1 DB record, got {mock_docker.create_preview_record.call_count}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_different_prs_get_different_locks(self, settings: Settings) -> None:
+        """Different PRs should use different locks and can run concurrently."""
+        import asyncio
+
+        service = GitHubService(settings)
+
+        call_order: list[str] = []
+
+        async def fake_build(*args, **kwargs):
+            call_order.append("build")
+            return "ephemeral-preview:abc123"
+
+        async def fake_start(*args, **kwargs):
+            call_order.append("start")
+            return "container-abc-123"
+
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        mock_docker.build_image = AsyncMock(side_effect=fake_build)
+        mock_docker._ensure_network = AsyncMock()
+        mock_docker.start_container = AsyncMock(side_effect=fake_start)
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            await asyncio.gather(
+                service.create_preview("owner", "repo", 10, "main", "sha1", docker_service=mock_docker),
+                service.create_preview("owner", "repo", 20, "main", "sha2", docker_service=mock_docker),
+            )
+
+        assert len(call_order) == 4
+
+    @pytest.mark.asyncio
+    async def test_get_preview_lock_returns_same_lock_for_same_pr(self) -> None:
+        """Same repo+pr should return the same lock object."""
+        lock1 = await _get_preview_lock("owner/repo", 42)
+        lock2 = await _get_preview_lock("owner/repo", 42)
+        assert lock1 is lock2
+
+    @pytest.mark.asyncio
+    async def test_get_preview_lock_returns_different_lock_for_different_pr(self) -> None:
+        """Different PRs should return different lock objects."""
+        lock1 = await _get_preview_lock("owner/repo", 10)
+        lock2 = await _get_preview_lock("owner/repo", 20)
+        assert lock1 is not lock2
 
 
 class TestPRDetails:

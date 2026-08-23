@@ -1,42 +1,297 @@
-"""Docker container management service stub.
+"""Docker container management service.
 
-In Phase 2+ this will handle:
-- Building preview images from PR branches
-- Starting/stopping preview containers
-- Managing Traefik labels for dynamic routing
-- Cleanup of expired environments
+Handles building preview images from PR branches,
+starting/stopping preview containers, managing Traefik labels
+for dynamic routing, and cleanup of expired environments.
 """
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import docker
+import git
+from docker.errors import DockerException, NotFound
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings, get_settings
+from app.models import PreviewEnvironment
+
+logger = logging.getLogger(__name__)
+
+NETWORK_NAME = "ephemeral"
 
 
-@dataclass
+class DockerServiceError(Exception):
+    """Base exception for Docker service errors."""
+
+
 class DockerService:
-    """Stub for Docker container operations."""
+    """Docker container operations for preview environments."""
 
-    docker_host: str = "unix:///var/run/docker.sock"
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        db_session: AsyncSession | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._db = db_session
+        self._client: docker.DockerClient | None = None
 
-    async def build_image(self, repository: str, branch: str, commit_sha: str) -> str:
-        """Build a Docker image for a preview environment. Stub returns empty string."""
-        # Phase 2: Implement with docker-py or HTTP API
-        return ""
+    def _get_client(self) -> docker.DockerClient:
+        """Get or create a Docker client, connecting lazily."""
+        if self._client is None:
+            try:
+                self._client = docker.DockerClient(
+                    base_url=self._settings.docker_host
+                )
+            except DockerException as exc:
+                raise DockerServiceError(
+                    f"Failed to connect to Docker daemon: {exc}"
+                ) from exc
+        return self._client
+
+    async def _ensure_network(self) -> None:
+        """Create the 'ephemeral' Docker network if it doesn't exist."""
+        def _create() -> None:
+            client = self._get_client()
+            try:
+                client.networks.get(NETWORK_NAME)
+                logger.debug("Network '%s' already exists", NETWORK_NAME)
+            except NotFound:
+                client.networks.create(NETWORK_NAME, driver="bridge")
+                logger.info("Created network '%s'", NETWORK_NAME)
+
+        await asyncio.get_running_loop().run_in_executor(None, _create)
+
+    def _build_image_sync(self, repository: str, branch: str, commit_sha: str) -> str:
+        """Clone a repo and build a Docker image. Runs in thread pool."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_path = Path(tmpdir) / "repo"
+            try:
+                repo = git.Repo.clone_from(
+                    repository,
+                    str(repo_path),
+                    branch=branch,
+                    depth=1,
+                )
+            except git.exc.GitCommandError as exc:
+                raise DockerServiceError(
+                    f"Failed to clone repository: {exc}"
+                ) from exc
+
+            try:
+                repo.git.checkout(commit_sha)
+            except git.exc.GitCommandError as exc:
+                raise DockerServiceError(
+                    f"Failed to checkout commit {commit_sha}: {exc}"
+                ) from exc
+
+            client = self._get_client()
+            image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
+            try:
+                image, build_logs = client.images.build(
+                    path=str(repo_path),
+                    tag=image_tag,
+                    rm=True,
+                )
+                for chunk in build_logs:
+                    if "stream" in chunk:
+                        logger.debug("build: %s", chunk["stream"].strip())
+                return image_tag
+            except DockerException as exc:
+                raise DockerServiceError(
+                    f"Failed to build Docker image: {exc}"
+                ) from exc
+
+    async def build_image(
+        self, repository: str, branch: str, commit_sha: str
+    ) -> str:
+        """Build a Docker image for a preview environment."""
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self._build_image_sync, repository, branch, commit_sha
+        )
+
+    def _start_container_sync(
+        self,
+        image: str,
+        container_name: str,
+        traefik_labels: dict[str, str],
+        pr_number: int,
+    ) -> str:
+        """Start a preview container. Runs in thread pool."""
+        client = self._get_client()
+        port = self._settings.default_port
+        try:
+            container = client.containers.run(
+                image,
+                name=container_name,
+                labels=traefik_labels,
+                detach=True,
+                network=NETWORK_NAME,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                read_only=True,
+                user="1000:1000",
+                pids_limit=100,
+                tmpfs={"/tmp": "size=64m"},
+                environment={"PORT": str(port)},
+            )
+            logger.info(
+                "Started container %s (image=%s, pr=%d)",
+                container.short_id,
+                image,
+                pr_number,
+            )
+            return container.id
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to start container: {exc}"
+            ) from exc
 
     async def start_container(
         self,
         image: str,
         container_name: str,
         traefik_labels: dict[str, str],
+        pr_number: int = 0,
     ) -> str:
-        """Start a preview container with Traefik labels. Stub returns empty string."""
-        # Phase 2: Implement with docker-py or HTTP API
-        return ""
+        """Start a preview container with Traefik labels."""
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            self._start_container_sync,
+            image,
+            container_name,
+            traefik_labels,
+            pr_number,
+        )
+
+    def _stop_container_sync(self, container_id: str) -> None:
+        """Stop and remove a preview container. Runs in thread pool."""
+        client = self._get_client()
+        try:
+            container = client.containers.get(container_id)
+            container.stop(timeout=10)
+            container.remove(force=True)
+            logger.info("Stopped and removed container %s", container_id[:12])
+        except NotFound:
+            logger.warning("Container %s not found, already removed", container_id[:12])
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to stop container: {exc}"
+            ) from exc
 
     async def stop_container(self, container_id: str) -> None:
-        """Stop and remove a preview container. Stub is a no-op."""
-        # Phase 2: Implement with docker-py or HTTP API
-        return
+        """Stop and remove a preview container."""
+        await asyncio.get_running_loop().run_in_executor(
+            None, self._stop_container_sync, container_id
+        )
 
-    async def list_preview_containers(self) -> list[dict]:
-        """List all active preview containers. Stub returns empty list."""
-        # Phase 2: Implement with docker-py or HTTP API
-        return []
+    async def list_preview_containers(self) -> list[dict[str, Any]]:
+        """List all active preview containers."""
+        def _list() -> list[dict[str, Any]]:
+            client = self._get_client()
+            containers = client.containers.list(
+                filters={"label": ["ephemeral.preview=true"]}
+            )
+            return [
+                {
+                    "id": c.id,
+                    "name": c.name,
+                    "status": c.status,
+                    "image": c.image.tags[0] if c.image.tags else "unknown",
+                }
+                for c in containers
+            ]
+
+        return await asyncio.get_running_loop().run_in_executor(None, _list)
+
+    # --- DB state tracking methods ---
+
+    async def create_preview_record(
+        self,
+        pr_number: int,
+        repo: str,
+        branch: str,
+        commit_sha: str,
+        container_id: str,
+        image_tag: str,
+        preview_url: str,
+    ) -> PreviewEnvironment:
+        """Save a new preview environment record to the database."""
+        record = PreviewEnvironment(
+            pr_number=pr_number,
+            repository=repo,
+            branch=branch,
+            commit_sha=commit_sha,
+            container_id=container_id,
+            image_tag=image_tag,
+            url=preview_url,
+            status="running",
+        )
+        self._db.add(record)
+        await self._db.flush()
+        logger.info(
+            "Created DB record for preview pr=%d repo=%s", pr_number, repo
+        )
+        return record
+
+    async def update_preview_status(
+        self, pr_number: int, repo: str, status: str
+    ) -> PreviewEnvironment | None:
+        """Update the status of a preview environment."""
+        stmt = select(PreviewEnvironment).where(
+            PreviewEnvironment.pr_number == pr_number,
+            PreviewEnvironment.repository == repo,
+        )
+        result = await self._db.execute(stmt)
+        record = result.scalar_one_or_none()
+        if record:
+            record.status = status
+            await self._db.flush()
+            logger.info(
+                "Updated preview status pr=%d repo=%s status=%s",
+                pr_number,
+                repo,
+                status,
+            )
+        return record
+
+    async def get_preview_by_pr(
+        self, pr_number: int, repo: str
+    ) -> PreviewEnvironment | None:
+        """Look up a preview environment by PR number and repo."""
+        stmt = select(PreviewEnvironment).where(
+            PreviewEnvironment.pr_number == pr_number,
+            PreviewEnvironment.repository == repo,
+        )
+        result = await self._db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def delete_preview_record(
+        self, pr_number: int, repo: str
+    ) -> None:
+        """Delete a preview environment record from the database."""
+        stmt = select(PreviewEnvironment).where(
+            PreviewEnvironment.pr_number == pr_number,
+            PreviewEnvironment.repository == repo,
+        )
+        result = await self._db.execute(stmt)
+        record = result.scalar_one_or_none()
+        if record:
+            await self._db.delete(record)
+            await self._db.flush()
+            logger.info(
+                "Deleted DB record for preview pr=%d repo=%s", pr_number, repo
+            )
+
+
+def _safe_tag(value: str) -> str:
+    """Sanitize a string for use as a Docker image tag."""
+    return re.sub(r"[^a-zA-Z0-9._-]", "", value)[:64]

@@ -8,7 +8,9 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.database import async_session
 from app.schemas import WebhookEvent, WebhookResponse
+from app.services.docker import DockerService
 from app.services.github import GitHubService, WebhookVerificationError
 
 logger = logging.getLogger(__name__)
@@ -65,12 +67,49 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
         event.repository_full_name,
         event.pr_number,
     )
-    if event.action == "opened":
-        return {"status": "processed", "message": "Preview creation queued"}
-    if event.action == "synchronize":
-        return {"status": "processed", "message": "Preview update queued"}
-    if event.action == "closed":
-        return {"status": "processed", "message": "Preview teardown queued"}
+    if not event.repository_full_name or not event.pr_number:
+        return {"status": "ignored", "message": "Missing required PR data"}
+
+    owner, repo = event.repository_full_name.split("/", 1)
+    service = get_github_service()
+
+    async with async_session() as db:
+        docker_service = DockerService(db_session=db)
+
+        if event.action == "opened":
+            result = await service.create_preview(
+                owner,
+                repo,
+                event.pr_number,
+                event.branch or "",
+                event.commit_sha or "",
+                docker_service=docker_service,
+            )
+            await db.commit()
+            return {"status": result["status"], "message": f"Preview {result['status']}"}
+
+        if event.action == "synchronize":
+            await service.teardown_preview(
+                owner, repo, event.pr_number, docker_service=docker_service
+            )
+            result = await service.create_preview(
+                owner,
+                repo,
+                event.pr_number,
+                event.branch or "",
+                event.commit_sha or "",
+                docker_service=docker_service,
+            )
+            await db.commit()
+            return {"status": result["status"], "message": f"Preview {result['status']}"}
+
+        if event.action == "closed":
+            result = await service.teardown_preview(
+                owner, repo, event.pr_number, docker_service=docker_service
+            )
+            await db.commit()
+            return {"status": result["status"], "message": result["message"]}
+
     return {"status": "ignored", "message": f"Unhandled PR action: {event.action}"}
 
 

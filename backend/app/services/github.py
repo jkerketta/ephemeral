@@ -23,6 +23,11 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
+# GitHub mints installation tokens valid for 1 hour but does not return a
+# machine-readable ``expires_in``/``expires_at`` we can trust for refresh
+# math, so expiry is derived from issuance time with a safety margin.
+INSTALLATION_TOKEN_TTL_SECONDS = 55 * 60
+
 _preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
 _preview_locks_guard = asyncio.Lock()
 
@@ -45,7 +50,15 @@ class WebhookVerificationError(GitHubServiceError):
 
 
 class GitHubAPIError(GitHubServiceError):
-    """Raised when a GitHub API call fails."""
+    """Raised when a GitHub API call fails.
+
+    ``status_code`` carries the HTTP status when the failure came from a
+    response, so callers can distinguish e.g. 401 (stale token) from 403.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class GitHubService:
@@ -94,7 +107,9 @@ class GitHubService:
     async def get_installation_token(self, installation_id: int) -> str:
         """Exchange JWT for an installation access token.
 
-        Tokens are cached and reused until near expiry.
+        Tokens are cached and reused until near expiry. GitHub's
+        installation-token response carries no reliable expiry field, so
+        the cache lifetime is computed from issuance (55 minutes).
         """
         now = time.time()
         cached = self._installation_tokens.get(installation_id)
@@ -117,14 +132,41 @@ class GitHubService:
             if response.status_code != 201:
                 raise GitHubAPIError(
                     f"Failed to get installation token: "
-                    f"{response.status_code} {response.text}"
+                    f"{response.status_code} {response.text}",
+                    status_code=response.status_code,
                 )
             data = response.json()
             self._installation_tokens[installation_id] = _CachedToken(
                 token=data["token"],
-                expires_at=now + data.get("expires_in", 3600) - 60,
+                expires_at=now + INSTALLATION_TOKEN_TTL_SECONDS,
             )
             return data["token"]
+
+    async def _call_with_fresh_token_on_401(
+        self, owner: str, repo: str, operation: Any
+    ) -> Any:
+        """Run an authenticated API call, evicting the cached installation
+        token exactly once on 401 and retrying with a freshly minted one.
+
+        A 401 means the cached token was revoked/suspended/expired
+        server-side; without eviction every call would keep failing until
+        local expiry (~55 min).
+        """
+        token, installation_id = await self._get_token_for_repo(owner, repo)
+        try:
+            return await operation(token)
+        except GitHubAPIError as exc:
+            if exc.status_code != 401:
+                raise
+            logger.warning(
+                "GitHub returned 401 for %s/%s; refreshing installation "
+                "token and retrying once",
+                owner,
+                repo,
+            )
+            self._installation_tokens.pop(installation_id, None)
+            fresh_token = await self.get_installation_token(installation_id)
+            return await operation(fresh_token)
 
     def validate_webhook_signature(
         self, payload: bytes, signature_header: str
@@ -165,26 +207,30 @@ class GitHubService:
 
         Returns the created comment data from the GitHub API.
         """
-        token = await self._get_token_for_repo(owner, repo)
-        url = (
-            f"{self._settings.github_api_base_url}"
-            f"/repos/{owner}/{repo}/issues/{pr_number}/comments"
-        )
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                json={"body": body},
+
+        async def send(token: str) -> dict:
+            url = (
+                f"{self._settings.github_api_base_url}"
+                f"/repos/{owner}/{repo}/issues/{pr_number}/comments"
             )
-            if response.status_code not in (200, 201):
-                raise GitHubAPIError(
-                    f"Failed to post comment: "
-                    f"{response.status_code} {response.text}"
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                    },
+                    json={"body": body},
                 )
-            return response.json()
+                if response.status_code not in (200, 201):
+                    raise GitHubAPIError(
+                        f"Failed to post comment: "
+                        f"{response.status_code} {response.text}",
+                        status_code=response.status_code,
+                    )
+                return response.json()
+
+        return await self._call_with_fresh_token_on_401(owner, repo, send)
 
     async def update_pr_comment(
         self,
@@ -197,48 +243,56 @@ class GitHubService:
 
         Returns the updated comment data from the GitHub API.
         """
-        token = await self._get_token_for_repo(owner, repo)
-        url = (
-            f"{self._settings.github_api_base_url}"
-            f"/repos/{owner}/{repo}/issues/comments/{comment_id}"
-        )
-        async with httpx.AsyncClient() as client:
-            response = await client.patch(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                json={"body": body},
+
+        async def send(token: str) -> dict:
+            url = (
+                f"{self._settings.github_api_base_url}"
+                f"/repos/{owner}/{repo}/issues/comments/{comment_id}"
             )
-            if response.status_code != 200:
-                raise GitHubAPIError(
-                    f"Failed to update comment: "
-                    f"{response.status_code} {response.text}"
+            async with httpx.AsyncClient() as client:
+                response = await client.patch(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                    },
+                    json={"body": body},
                 )
-            return response.json()
+                if response.status_code != 200:
+                    raise GitHubAPIError(
+                        f"Failed to update comment: "
+                        f"{response.status_code} {response.text}",
+                        status_code=response.status_code,
+                    )
+                return response.json()
+
+        return await self._call_with_fresh_token_on_401(owner, repo, send)
 
     async def get_pr_details(self, owner: str, repo: str, pr_number: int) -> dict:
         """Fetch PR details from GitHub API."""
-        token = await self._get_token_for_repo(owner, repo)
-        url = (
-            f"{self._settings.github_api_base_url}"
-            f"/repos/{owner}/{repo}/pulls/{pr_number}"
-        )
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                },
+
+        async def send(token: str) -> dict:
+            url = (
+                f"{self._settings.github_api_base_url}"
+                f"/repos/{owner}/{repo}/pulls/{pr_number}"
             )
-            if response.status_code != 200:
-                raise GitHubAPIError(
-                    f"Failed to get PR details: "
-                    f"{response.status_code} {response.text}"
+            async with httpx.AsyncClient() as client:
+                response = await client.get(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                    },
                 )
-            return response.json()
+                if response.status_code != 200:
+                    raise GitHubAPIError(
+                        f"Failed to get PR details: "
+                        f"{response.status_code} {response.text}",
+                        status_code=response.status_code,
+                    )
+                return response.json()
+
+        return await self._call_with_fresh_token_on_401(owner, repo, send)
 
     async def create_commit_status(
         self,
@@ -250,38 +304,43 @@ class GitHubService:
         target_url: str | None = None,
     ) -> None:
         """Post commit status to GitHub."""
-        token = await self._get_token_for_repo(owner, repo)
-        url = (
-            f"{self._settings.github_api_base_url}"
-            f"/repos/{owner}/{repo}/statuses/{sha}"
-        )
-        payload: dict = {
-            "state": state,
-            "description": description,
-            "context": "ephemeral/preview",
-        }
-        if target_url:
-            payload["target_url"] = target_url
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                },
-                json=payload,
-            )
-            if response.status_code not in (200, 201):
-                raise GitHubAPIError(
-                    f"Failed to create commit status: "
-                    f"{response.status_code} {response.text}"
-                )
 
-    async def _get_token_for_repo(self, owner: str, repo: str) -> str:
+        async def send(token: str) -> None:
+            url = (
+                f"{self._settings.github_api_base_url}"
+                f"/repos/{owner}/{repo}/statuses/{sha}"
+            )
+            payload: dict = {
+                "state": state,
+                "description": description,
+                "context": "ephemeral/preview",
+            }
+            if target_url:
+                payload["target_url"] = target_url
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                    },
+                    json=payload,
+                )
+                if response.status_code not in (200, 201):
+                    raise GitHubAPIError(
+                        f"Failed to create commit status: "
+                        f"{response.status_code} {response.text}",
+                        status_code=response.status_code,
+                    )
+
+        await self._call_with_fresh_token_on_401(owner, repo, send)
+
+    async def _get_token_for_repo(self, owner: str, repo: str) -> tuple[str, int]:
         """Get an installation token for a repository.
 
         Fetches the installation ID for the repo, then exchanges
-        for an access token.
+        for an access token. Returns ``(token, installation_id)`` so
+        callers can evict exactly this installation's cache entry.
         """
         jwt_token = self.generate_jwt()
         url = (
@@ -299,10 +358,12 @@ class GitHubService:
             if response.status_code != 200:
                 raise GitHubAPIError(
                     f"Failed to get installation for {owner}/{repo}: "
-                    f"{response.status_code} {response.text}"
+                    f"{response.status_code} {response.text}",
+                    status_code=response.status_code,
                 )
             installation_id = response.json()["id"]
-        return await self.get_installation_token(installation_id)
+        token = await self.get_installation_token(installation_id)
+        return token, installation_id
 
     # --- Preview lifecycle (Phase 3) ---
 

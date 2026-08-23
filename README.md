@@ -66,6 +66,13 @@ Preview containers are labeled `ephemeral.preview=true`, which is what `ephemera
 | `frontend/` | Static landing page (plain HTML/CSS/JS, no build step) |
 | `traefik/` | Traefik v3 static configuration |
 | `docker-compose.yml` | Ephemeral's own stack: `traefik` + `ephemeral` + `db` |
+| `testapp/` | Sample Compose app (Next.js + Prisma + Postgres) used for E2E validation |
+| `docs/` | Validation guides: master checklist ([`VALIDATION.md`](./docs/VALIDATION.md)) and per-phase E2E notes |
+
+Preview hostnames include a sanitized repo scope —
+`pr-{n}-{owner}{repo}.<domain>` — so PR numbers can never collide across
+repositories, and compose projects are named
+`ephemeral-pr-{n}-{owner}{repo}`.
 
 ## Development
 
@@ -76,7 +83,17 @@ docker compose up -d          # build and run the full stack
 ./installer/setup-cli.sh      # put the CLI on PATH
 ```
 
-Copy `.env.example` to `.env` and fill in your GitHub App values (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`). Backend tests live in `backend/tests/`.
+Copy `.env.example` to `.env` and fill in your GitHub App values (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`) — every variable is documented inline there. Backend tests live in `backend/tests/`; run them with:
+
+```bash
+cd backend && python -m pytest --cov=app
+```
+
+## Documentation
+
+- [`docs/VALIDATION.md`](./docs/VALIDATION.md) — master V1 acceptance checklist with exact commands and expected output
+- [`docs/testing-phase4.md`](./docs/testing-phase4.md) — manual E2E walkthrough for Compose-stack apps
+- [`CHANGELOG.md`](./CHANGELOG.md) — what shipped in each phase
 
 > **Note:** This is a private project. See the repo for contribution details.
 

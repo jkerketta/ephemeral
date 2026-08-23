@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
 from app.config import Settings
+from app.models import PreviewEnvironment
 from app.services.docker import (
     COMPOSE_FILE,
+    NETWORK_NAME,
     DockerService,
     DockerServiceError,
-    NETWORK_NAME,
     traefik_labels,
 )
+from app.services.github import GitHubService
 
 
 @pytest.fixture
@@ -278,3 +282,226 @@ class TestAttachTraefik:
 
         assert url == "https://pr-3.ephemeral.local"
         web_container.remove.assert_called_once_with(force=True)
+
+
+CLONE_DIR = Path("/tmp/ephemeral-test-clone")
+
+
+def _make_docker_mock(*, has_compose: bool) -> MagicMock:
+    """Build a mock DockerService wired for create_preview tests."""
+    mock_docker = MagicMock()
+    mock_docker._db = None
+    mock_docker.clone_repo = AsyncMock(return_value=CLONE_DIR)
+    mock_docker.has_compose = MagicMock(return_value=has_compose)
+    mock_docker.has_compose.__name__ = "has_compose"
+    return mock_docker
+
+
+class TestStackModelColumn:
+    """Tests for the stack column on PreviewEnvironment."""
+
+    def test_stack_column_defaults_false(self) -> None:
+        col = PreviewEnvironment.__table__.columns["stack"]
+        assert col.default.arg is False
+
+    @pytest.mark.asyncio
+    async def test_create_preview_record_persists_stack_flag(
+        self, settings: Settings
+    ) -> None:
+        mock_db = MagicMock()
+        mock_db.add = MagicMock()
+        mock_db.flush = AsyncMock()
+
+        service = DockerService(settings=settings, db_session=mock_db)
+
+        record = await service.create_preview_record(
+            pr_number=42,
+            repo="owner/repo",
+            branch="feature/test",
+            commit_sha="abc123",
+            container_id=None,
+            image_tag=None,
+            preview_url="https://pr-42.ephemeral.local",
+            stack=True,
+        )
+
+        assert record.stack is True
+        assert record.container_id is None
+
+
+class TestCreatePreviewStackPath:
+    """Tests for Compose-aware lifecycle wiring in create_preview."""
+
+    @pytest.mark.asyncio
+    async def test_create_preview_uses_compose_when_detected(
+        self, settings: Settings
+    ) -> None:
+        service = GitHubService(settings)
+
+        mock_docker = _make_docker_mock(has_compose=True)
+        mock_docker.compose_up = MagicMock(return_value=["c1", "c2"])
+        mock_docker.attach_traefik = MagicMock(
+            return_value="https://pr-42.ephemeral.local"
+        )
+        mock_docker.build_image = AsyncMock()
+        mock_docker.start_container = AsyncMock()
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner", "repo", 42, "feature/x", "sha1",
+                docker_service=mock_docker,
+            )
+
+        assert result["status"] == "created"
+        assert result["preview_url"] == "https://pr-42.ephemeral.local"
+        mock_docker.clone_repo.assert_called_once_with(
+            "https://github.com/owner/repo.git", "feature/x", "sha1", ANY
+        )
+        mock_docker.has_compose.assert_called_once_with(CLONE_DIR)
+        mock_docker.compose_up.assert_called_once_with("ephemeral-pr-42", CLONE_DIR)
+        mock_docker.attach_traefik.assert_called_once_with(["c1", "c2"], 42)
+        mock_docker.build_image.assert_not_called()
+        mock_docker.start_container.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_preview_single_image_when_no_compose(
+        self, settings: Settings
+    ) -> None:
+        service = GitHubService(settings)
+
+        mock_docker = _make_docker_mock(has_compose=False)
+        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:sha1")
+        mock_docker._ensure_network = AsyncMock()
+        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+        mock_docker.compose_up = MagicMock()
+        mock_docker.attach_traefik = MagicMock()
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner", "repo", 42, "feature/x", "sha1",
+                docker_service=mock_docker,
+            )
+
+        assert result["status"] == "created"
+        assert result["container_id"] == "container-abc-123"
+        mock_docker.build_image.assert_called_once_with(
+            "https://github.com/owner/repo.git",
+            "feature/x",
+            "sha1",
+            repo_path=CLONE_DIR,
+        )
+        mock_docker.start_container.assert_called_once()
+        mock_docker.compose_up.assert_not_called()
+        mock_docker.attach_traefik.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_sync_calls_are_offloaded_to_executor(
+        self, settings: Settings
+    ) -> None:
+        service = GitHubService(settings)
+
+        real_loop = asyncio.get_running_loop()
+        real_run_in_executor = real_loop.run_in_executor
+        offloaded: list[str] = []
+
+        def spying_run_in_executor(executor, fn, *args):  # type: ignore[no-untyped-def]
+            offloaded.append(getattr(fn, "__name__", str(fn)))
+            return real_run_in_executor(executor, fn, *args)
+
+        fake_loop = SimpleNamespace(run_in_executor=spying_run_in_executor)
+
+        mock_docker = _make_docker_mock(has_compose=True)
+        mock_docker.compose_up = MagicMock(return_value=["c1"])
+        mock_docker.compose_up.__name__ = "compose_up"
+        mock_docker.attach_traefik = MagicMock(
+            return_value="https://pr-42.ephemeral.local"
+        )
+        mock_docker.attach_traefik.__name__ = "attach_traefik"
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+            patch(
+                "app.services.github.asyncio.get_running_loop",
+                return_value=fake_loop,
+            ),
+        ):
+            await service.create_preview(
+                "owner", "repo", 42, "feature/x", "sha1",
+                docker_service=mock_docker,
+            )
+
+        assert "has_compose" in offloaded
+        assert "compose_up" in offloaded
+        assert "attach_traefik" in offloaded
+
+
+class TestTeardownStackBranch:
+    """Tests for Compose teardown wiring in teardown_preview."""
+
+    @pytest.mark.asyncio
+    async def test_teardown_runs_compose_down_for_stacks(
+        self, settings: Settings
+    ) -> None:
+        service = GitHubService(settings)
+
+        mock_record = MagicMock()
+        mock_record.stack = True
+        mock_record.container_id = "old-container-id"
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=mock_record)
+        mock_docker.stop_container = AsyncMock()
+        mock_docker.delete_preview_record = AsyncMock()
+        mock_docker.compose_down = MagicMock(return_value=None)
+
+        real_loop = asyncio.get_running_loop()
+
+        with patch(
+            "app.services.github.asyncio.get_running_loop", return_value=real_loop
+        ):
+            result = await service.teardown_preview(
+                "owner", "repo", 42, docker_service=mock_docker
+            )
+
+        assert result["status"] == "torn_down"
+        mock_docker.compose_down.assert_called_once_with("ephemeral-pr-42")
+        mock_docker.stop_container.assert_not_called()
+        mock_docker.delete_preview_record.assert_called_once_with(42, "owner/repo")
+
+    @pytest.mark.asyncio
+    async def test_teardown_stops_container_for_single_image(
+        self, settings: Settings
+    ) -> None:
+        service = GitHubService(settings)
+
+        mock_record = MagicMock()
+        mock_record.stack = False
+        mock_record.container_id = "container-abc-123"
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=mock_record)
+        mock_docker.stop_container = AsyncMock()
+        mock_docker.delete_preview_record = AsyncMock()
+        mock_docker.compose_down = MagicMock()
+
+        real_loop = asyncio.get_running_loop()
+
+        with patch(
+            "app.services.github.asyncio.get_running_loop", return_value=real_loop
+        ):
+            result = await service.teardown_preview(
+                "owner", "repo", 42, docker_service=mock_docker
+            )
+
+        assert result["status"] == "torn_down"
+        mock_docker.stop_container.assert_called_once_with("container-abc-123")
+        mock_docker.compose_down.assert_not_called()

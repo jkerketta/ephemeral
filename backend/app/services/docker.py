@@ -12,6 +12,7 @@ import logging
 import re
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -242,52 +243,111 @@ class DockerService:
         )
         return f"https://pr-{pr_number}.{self._settings.traefik_domain}"
 
-    def _build_image_sync(self, repository: str, branch: str, commit_sha: str) -> str:
-        """Clone a repo and build a Docker image. Runs in thread pool."""
+    def _clone_repo_sync(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        dest: Path,
+    ) -> Path:
+        """Clone a repo branch at a commit into dest. Runs in thread pool."""
+        try:
+            repo = git.Repo.clone_from(
+                repository,
+                str(dest),
+                branch=branch,
+                depth=1,
+            )
+        except git.exc.GitCommandError as exc:
+            raise DockerServiceError(
+                f"Failed to clone repository: {exc}"
+            ) from exc
+
+        try:
+            repo.git.checkout(commit_sha)
+        except git.exc.GitCommandError as exc:
+            raise DockerServiceError(
+                f"Failed to checkout commit {commit_sha}: {exc}"
+            ) from exc
+        return dest
+
+    async def clone_repo(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        dest: Path,
+    ) -> Path:
+        """Clone the PR branch at a commit into dest, returning the path."""
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            self._clone_repo_sync,
+            repository,
+            branch,
+            commit_sha,
+            dest,
+        )
+
+    def _build_image_at(self, repo_path: Path, commit_sha: str) -> str:
+        """Build an image from an existing checkout. Runs in thread pool."""
+        client = self._get_client()
+        image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
+        try:
+            image, build_logs = client.images.build(
+                path=str(repo_path),
+                tag=image_tag,
+                rm=True,
+            )
+            for chunk in build_logs:
+                if "stream" in chunk:
+                    logger.debug("build: %s", chunk["stream"].strip())
+            return image_tag
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to build Docker image: {exc}"
+            ) from exc
+
+    def _build_image_sync(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        repo_path: Path | None = None,
+    ) -> str:
+        """Build a Docker image, cloning first unless repo_path given.
+
+        Runs in thread pool.
+        """
+        if repo_path is not None:
+            return self._build_image_at(Path(repo_path), commit_sha)
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo_path = Path(tmpdir) / "repo"
-            try:
-                repo = git.Repo.clone_from(
-                    repository,
-                    str(repo_path),
-                    branch=branch,
-                    depth=1,
-                )
-            except git.exc.GitCommandError as exc:
-                raise DockerServiceError(
-                    f"Failed to clone repository: {exc}"
-                ) from exc
-
-            try:
-                repo.git.checkout(commit_sha)
-            except git.exc.GitCommandError as exc:
-                raise DockerServiceError(
-                    f"Failed to checkout commit {commit_sha}: {exc}"
-                ) from exc
-
-            client = self._get_client()
-            image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
-            try:
-                image, build_logs = client.images.build(
-                    path=str(repo_path),
-                    tag=image_tag,
-                    rm=True,
-                )
-                for chunk in build_logs:
-                    if "stream" in chunk:
-                        logger.debug("build: %s", chunk["stream"].strip())
-                return image_tag
-            except DockerException as exc:
-                raise DockerServiceError(
-                    f"Failed to build Docker image: {exc}"
-                ) from exc
+            clone_dir = Path(tmpdir) / "repo"
+            clone_dir = self._clone_repo_sync(repository, branch, commit_sha, clone_dir)
+            return self._build_image_at(clone_dir, commit_sha)
 
     async def build_image(
-        self, repository: str, branch: str, commit_sha: str
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        *,
+        repo_path: Path | None = None,
     ) -> str:
-        """Build a Docker image for a preview environment."""
+        """Build a Docker image for a preview environment.
+
+        When ``repo_path`` is given, an existing checkout is used and
+        no clone is performed.
+        """
         return await asyncio.get_running_loop().run_in_executor(
-            None, self._build_image_sync, repository, branch, commit_sha
+            None,
+            partial(
+                self._build_image_sync,
+                repository,
+                branch,
+                commit_sha,
+                repo_path,
+            ),
         )
 
     def _start_container_sync(
@@ -392,9 +452,10 @@ class DockerService:
         repo: str,
         branch: str,
         commit_sha: str,
-        container_id: str,
-        image_tag: str,
-        preview_url: str,
+        container_id: str | None = None,
+        image_tag: str | None = None,
+        preview_url: str | None = None,
+        stack: bool = False,
     ) -> PreviewEnvironment:
         """Save a new preview environment record to the database."""
         record = PreviewEnvironment(
@@ -405,6 +466,7 @@ class DockerService:
             container_id=container_id,
             image_tag=image_tag,
             url=preview_url,
+            stack=stack,
             status="running",
         )
         self._db.add(record)

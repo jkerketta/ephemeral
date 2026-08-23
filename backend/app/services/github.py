@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import logging
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -314,21 +315,24 @@ class GitHubService:
         commit_sha: str,
         *,
         docker_service: Any | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, str | None]:
         """Create a preview environment for a PR.
 
-        Builds a Docker image from the PR branch, starts a container
-        with Traefik labels, and tracks state in the database.
+        Clones the PR branch once, detects a docker-compose.yml, and either
+        brings up a Compose stack (attaching Traefik to its web service) or
+        builds/starts a single image. State is tracked in the database.
         """
         from app.services.docker import (
             DockerService,
             DockerServiceError,
+            traefik_labels,
         )
 
         if docker_service is None:
             docker_service = DockerService(db_session=None)
 
         full_repo = f"{owner}/{repo}"
+        repo_url = f"https://github.com/{full_repo}.git"
 
         lock = await _get_preview_lock(full_repo, pr_number)
         async with lock:
@@ -342,7 +346,7 @@ class GitHubService:
                         full_repo,
                     )
                     preview_url = (
-                        existing.preview_url
+                        existing.url
                         or f"https://pr-{pr_number}.{self._settings.traefik_domain}"
                     )
                     return {
@@ -351,29 +355,56 @@ class GitHubService:
                         "container_id": existing.container_id,
                     }
 
+            loop = asyncio.get_running_loop()
+
             try:
-                image_tag = await docker_service.build_image(
-                    f"https://github.com/{full_repo}.git", branch, commit_sha
-                )
+                with tempfile.TemporaryDirectory(prefix="ephemeral-") as tmpdir:
+                    clone_dir = await docker_service.clone_repo(
+                        repo_url, branch, commit_sha, Path(tmpdir) / "repo"
+                    )
+                    is_stack = await loop.run_in_executor(
+                        None, docker_service.has_compose, clone_dir
+                    )
 
-                await docker_service._ensure_network()
+                    if is_stack:
+                        project = f"ephemeral-pr-{pr_number}"
+                        container_ids = await loop.run_in_executor(
+                            None, docker_service.compose_up, project, clone_dir
+                        )
+                        logger.info(
+                            "Compose stack up for pr=%d (%d containers)",
+                            pr_number,
+                            len(container_ids),
+                        )
+                        preview_url = await loop.run_in_executor(
+                            None,
+                            docker_service.attach_traefik,
+                            container_ids,
+                            pr_number,
+                        )
+                        container_id = None
+                        image_tag = None
+                    else:
+                        image_tag = await docker_service.build_image(
+                            repo_url, branch, commit_sha, repo_path=clone_dir
+                        )
 
-                container_name = f"ephemeral-pr-{pr_number}-{_safe_name(repo)}"
-                traefik_labels = {
-                    "ephemeral.preview": "true",
-                    "ephemeral.pr": str(pr_number),
-                    "traefik.enable": "true",
-                    f"traefik.http.routers.preview-{pr_number}.rule": f"Host(`pr-{pr_number}.{self._settings.traefik_domain}`)",
-                    f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": str(
-                        self._settings.default_port
-                    ),
-                }
+                        await docker_service._ensure_network()
 
-                container_id = await docker_service.start_container(
-                    image_tag, container_name, traefik_labels, pr_number=pr_number
-                )
+                        container_name = f"ephemeral-pr-{pr_number}-{_safe_name(repo)}"
+                        labels = traefik_labels(
+                            pr_number,
+                            self._settings.traefik_domain,
+                            self._settings.default_port,
+                        )
 
-                preview_url = f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+                        container_id = await docker_service.start_container(
+                            image_tag, container_name, labels, pr_number=pr_number
+                        )
+
+                        preview_url = (
+                            f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+                        )
 
                 # Persist to DB
                 if docker_service._db is not None:
@@ -385,6 +416,7 @@ class GitHubService:
                         container_id=container_id,
                         image_tag=image_tag,
                         preview_url=preview_url,
+                        stack=is_stack,
                     )
 
                 await self.create_commit_status(
@@ -393,7 +425,7 @@ class GitHubService:
                     commit_sha,
                     "success",
                     f"Preview ready at {preview_url}",
-                    target_url=preview_url,
+                    target_url=preview_url or None,
                 )
 
                 await self.post_pr_comment(
@@ -402,7 +434,11 @@ class GitHubService:
                     pr_number,
                     f"🚀 **Preview environment ready!**\n\n"
                     f"🔗 {preview_url}\n\n"
-                    f"Container: `{container_id[:12]}`",
+                    + (
+                        f"Stack: `{len(container_ids)} containers`"
+                        if is_stack
+                        else f"Container: `{container_id[:12]}`"
+                    ),
                 )
 
                 return {
@@ -458,7 +494,15 @@ class GitHubService:
             else:
                 record = None
 
-            if record and record.container_id:
+            if record is not None and bool(getattr(record, "stack", False)):
+                # Compose stacks are torn down with their volumes.
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    None,
+                    docker_service.compose_down,
+                    f"ephemeral-pr-{pr_number}",
+                )
+            elif record and record.container_id:
                 await docker_service.stop_container(record.container_id)
 
             if docker_service._db is not None:

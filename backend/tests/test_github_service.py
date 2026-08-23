@@ -362,13 +362,15 @@ class TestPreviewLifecycleStubs:
 
     @pytest.mark.asyncio
     async def test_create_preview_builds_and_starts_container(
-        self, settings: Settings
+        self, settings: Settings, tmp_path: MagicMock
     ) -> None:
         """create_preview should build image, start container, and post comment."""
         service = GitHubService(settings)
 
         mock_docker = MagicMock()
         mock_docker._db = None
+        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+        mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(return_value="container-abc-123")
@@ -394,7 +396,7 @@ class TestPreviewLifecycleStubs:
 
     @pytest.mark.asyncio
     async def test_create_preview_handles_build_failure(
-        self, settings: Settings
+        self, settings: Settings, tmp_path: MagicMock
     ) -> None:
         """create_preview should handle Docker build errors gracefully."""
         from app.services.docker import DockerServiceError
@@ -403,6 +405,8 @@ class TestPreviewLifecycleStubs:
 
         mock_docker = MagicMock()
         mock_docker._db = None
+        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+        mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.build_image = AsyncMock(
             side_effect=DockerServiceError("Build failed")
         )
@@ -426,6 +430,7 @@ class TestPreviewLifecycleStubs:
 
         mock_record = MagicMock()
         mock_record.container_id = "container-abc-123"
+        mock_record.stack = False
 
         mock_docker = MagicMock()
         mock_docker._db = MagicMock()
@@ -459,12 +464,16 @@ class TestPreviewLifecycleStubs:
         mock_docker.stop_container.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_traefik_labels_are_per_pr(self, settings: Settings) -> None:
+    async def test_traefik_labels_are_per_pr(
+        self, settings: Settings, tmp_path: MagicMock
+    ) -> None:
         """Traefik labels must be namespaced per PR to allow concurrent previews."""
         service = GitHubService(settings)
 
         mock_docker = MagicMock()
         mock_docker._db = None
+        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+        mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(return_value="container-abc-123")
@@ -499,7 +508,9 @@ class TestConcurrencyGuard:
     """Tests for the per-PR asyncio lock idempotency guard."""
 
     @pytest.mark.asyncio
-    async def test_concurrent_create_preview_serialized(self, settings: Settings) -> None:
+    async def test_concurrent_create_preview_serialized(
+        self, settings: Settings, tmp_path: MagicMock
+    ) -> None:
         """Two concurrent create_preview calls for the same PR with a DB should
         produce exactly one container and one DB record."""
         import asyncio
@@ -538,6 +549,8 @@ class TestConcurrencyGuard:
 
         mock_docker = MagicMock()
         mock_docker._db = MagicMock()  # truthy — activates idempotency path
+        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+        mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
         mock_docker.create_preview_record = AsyncMock(side_effect=fake_create_preview_record)
         mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
@@ -561,7 +574,9 @@ class TestConcurrencyGuard:
         )
 
     @pytest.mark.asyncio
-    async def test_different_prs_get_different_locks(self, settings: Settings) -> None:
+    async def test_different_prs_get_different_locks(
+        self, settings: Settings, tmp_path: MagicMock
+    ) -> None:
         """Different PRs should use different locks and can run concurrently."""
         import asyncio
 
@@ -570,15 +585,19 @@ class TestConcurrencyGuard:
         call_order: list[str] = []
 
         async def fake_build(*args, **kwargs):
+            await asyncio.sleep(0)
             call_order.append("build")
             return "ephemeral-preview:abc123"
 
         async def fake_start(*args, **kwargs):
+            await asyncio.sleep(0)
             call_order.append("start")
             return "container-abc-123"
 
         mock_docker = MagicMock()
         mock_docker._db = None
+        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+        mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.build_image = AsyncMock(side_effect=fake_build)
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(side_effect=fake_start)

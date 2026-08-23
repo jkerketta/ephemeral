@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Ephemeral one-line installer.
+# Ephemeral installer.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash
+#   git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh
 #   ./install.sh [--ci]
+#
+# The curl|sh form returns when the repository goes public:
+#   curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash
 #
 # Idempotent: safe to re-run. Never prints secret values back to the terminal.
 
@@ -200,6 +203,9 @@ if [[ "${CI_MODE}" == true ]]; then
   APP_ID="${GITHUB_APP_ID:-${CURRENT_APP_ID}}"
   KEY_PATH="${GITHUB_APP_PRIVATE_KEY_PATH:-${CURRENT_KEY_PATH}}"
   WEBHOOK_SECRET="${GITHUB_WEBHOOK_SECRET:-${CURRENT_WEBHOOK_SECRET}}"
+  if [[ -n "${KEY_PATH}" && ! -r "${KEY_PATH}" ]]; then
+    die "--ci: GITHUB_APP_PRIVATE_KEY_PATH is set but not readable: ${KEY_PATH}"
+  fi
 else
   # Prompts read from /dev/tty, so they work even when piped via curl|bash.
   if [[ -r /dev/tty && -w /dev/tty ]]; then
@@ -213,24 +219,22 @@ else
     while :; do
       prompt_reply KEY_PATH "Path to the GitHub App private key (.pem)" "${CURRENT_KEY_PATH}"
       if [[ -z "${KEY_PATH}" ]]; then
+        # Empty reply keeps the stored value untouched so Enter always escapes
+        # the prompt; kept paths are never re-validated against this host.
         KEY_PATH="${CURRENT_KEY_PATH}"
-      fi
-      if [[ -z "${KEY_PATH}" ]]; then
+        if [[ -n "${KEY_PATH}" ]]; then
+          warn "Keeping stored key path without re-validating it: ${KEY_PATH}"
+        fi
         break
       fi
       if [[ ! -r "${KEY_PATH}" ]]; then
         warn "File not found or not readable: ${KEY_PATH}"
         continue
       fi
+      # Newly typed paths are made absolute before they are written to .env.
+      KEY_PATH="$(cd "$(dirname "${KEY_PATH}")" && pwd)/$(basename "${KEY_PATH}")"
       break
     done
-    if [[ -n "${KEY_PATH}" && ! -r "${KEY_PATH}" ]]; then
-      warn "Keeping previous key path; '${KEY_PATH}' is not readable."
-      KEY_PATH=""
-    fi
-    if [[ -n "${KEY_PATH}" ]]; then
-      KEY_PATH="$(cd "$(dirname "${KEY_PATH}")" && pwd)/$(basename "${KEY_PATH}")"
-    fi
     prompt_secret WEBHOOK_SECRET "GitHub webhook secret" "${CURRENT_WEBHOOK_SECRET}"
     if [[ -z "${WEBHOOK_SECRET}" ]]; then
       WEBHOOK_SECRET="${CURRENT_WEBHOOK_SECRET}"

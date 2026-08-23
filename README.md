@@ -6,10 +6,10 @@ Ephemeral listens for GitHub pull-request webhooks, builds the branch into a Doc
 
 ## Quick start
 
-One-line install (macOS and Linux, requires Docker):
+Install from a checkout (macOS and Linux, requires Docker):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash
+git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh
 ```
 
 Then:

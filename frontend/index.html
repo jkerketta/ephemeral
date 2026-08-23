@@ -295,7 +295,7 @@
 
       <div class="install-wrap" id="install">
         <div class="install-box">
-          <code id="install-command"><span class="prompt">$ </span>curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash</code>
+          <code id="install-command" data-command="git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh"><span class="prompt">$ </span>git clone https://github.com/jkerketta/ephemeral.git &amp;&amp; cd ephemeral &amp;&amp; ./installer/install.sh</code>
           <button class="copy-btn" id="copy-button" type="button" aria-label="Copy install command">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="13" height="13" rx="2"/>
@@ -304,7 +304,7 @@
             <span id="copy-label">Copy</span>
           </button>
         </div>
-        <p class="install-note">Requires Docker Desktop (macOS) or Docker Engine (Linux). Reviews the script before piping it to bash — that's good practice.</p>
+        <p class="install-note">Requires Docker Desktop (macOS) or Docker Engine (Linux). Read the installer before running it — that's good practice.</p>
       </div>
     </div>
   </header>
@@ -393,7 +393,7 @@
     (function () {
       var button = document.getElementById("copy-button");
       var label = document.getElementById("copy-label");
-      var command = document.getElementById("install-command").textContent.trim();
+      var command = document.getElementById("install-command").getAttribute("data-command");
       var resetTimer = null;
 
       function markCopied() {
@@ -414,7 +414,7 @@
         area.style.opacity = "0";
         document.body.appendChild(area);
         area.select();
-        try { document.execCommand("copy"); markCopied(); } catch (err) { /* noop */ }
+        try { if (document.execCommand("copy")) { markCopied(); } } catch (err) { /* noop */ }
         document.body.removeChild(area);
       }
 

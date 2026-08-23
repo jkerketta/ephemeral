@@ -162,6 +162,37 @@ class TestWebhookVerification:
         with pytest.raises(WebhookVerificationError, match="Invalid signature format"):
             service.validate_webhook_signature(b"payload", "not-a-signature")
 
+    def test_non_ascii_signature_raises_verification_error(
+        self, settings: Settings
+    ) -> None:
+        """A latin-1 decoded non-ASCII header must 401 cleanly, never
+        raise TypeError from hmac.compare_digest (which became a 500)."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+        bad_sig = "sha256=" + "\xe9\xab" * 32
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(payload, bad_sig)
+
+    def test_uppercase_hex_signature_rejected(
+        self, settings: Settings
+    ) -> None:
+        """Uppercase hex is well-formed but can never match our lowercase
+        digest; reject it without hitting compare_digest."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(
+                payload, "sha256=" + ("A" * 64)
+            )
+
+    def test_wrong_length_hex_rejected(self, settings: Settings) -> None:
+        service = GitHubService(settings)
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(b"payload", "sha256=" + "0" * 63)
+
 
 class TestInstallationToken:
     """Tests for installation token exchange."""

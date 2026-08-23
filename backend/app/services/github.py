@@ -23,6 +23,9 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
+# SHA-256 hex digests: exactly 64 lowercase hex chars.
+_HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
 # GitHub mints installation tokens valid for 1 hour but does not return a
 # machine-readable ``expires_in``/``expires_at`` we can trust for refresh
 # math, so expiry is derived from issuance time with a safety margin.
@@ -193,6 +196,11 @@ class GitHubService:
             raise WebhookVerificationError("Invalid signature format")
 
         expected_sig = signature_header[7:]  # strip "sha256="
+        # compare_digest raises TypeError on non-ASCII strings (which
+        # Starlette headers can carry via latin-1); enforce the exact
+        # lowercase-hex digest shape first so garbage is a clean 401.
+        if _HEX_DIGEST_RE.fullmatch(expected_sig) is None:
+            raise WebhookVerificationError("Invalid signature")
         computed = hmac.new(
             self._settings.github_webhook_secret.encode("utf-8"),
             payload,

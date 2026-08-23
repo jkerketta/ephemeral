@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     app_host: str = "0.0.0.0"
     app_port: int = 8000
 
+    # Debug mode gates developer conveniences (SQL echo, API docs) that
+    # must stay off in production.
+    debug: bool = False
+
     database_url: str = "postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral"
 
     github_app_id: str = ""

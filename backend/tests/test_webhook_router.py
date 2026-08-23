@@ -174,6 +174,27 @@ class TestWebhookEndpoint:
 
         assert response.status_code == 401
 
+    def test_non_ascii_signature_returns_401_not_500(
+        self, client: TestClient
+    ) -> None:
+        """Non-ASCII signature headers must be a clean 401, never a
+        TypeError leaking out as a 500."""
+        payload = b'{"action": "opened"}'
+
+        response = client.post(
+            "/webhook",
+            content=payload,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": (
+                    "sha256=" + "\xe9\xab" * 32
+                ).encode("latin-1"),
+                "Content-Type": "application/json",
+            },
+        )
+
+        assert response.status_code == 401
+
     @pytest.mark.asyncio
     async def test_pr_synchronize_event(
         self, async_client_factory, webhook_secret: bytes

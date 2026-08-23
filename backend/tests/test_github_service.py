@@ -371,6 +371,8 @@ class TestPreviewLifecycleStubs:
         mock_docker._db = None
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
+        mock_docker.get_compose_file = MagicMock(return_value=None)
+        mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(return_value="container-abc-123")
@@ -407,6 +409,8 @@ class TestPreviewLifecycleStubs:
         mock_docker._db = None
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
+        mock_docker.get_compose_file = MagicMock(return_value=None)
+        mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.build_image = AsyncMock(
             side_effect=DockerServiceError("Build failed")
         )
@@ -474,6 +478,8 @@ class TestPreviewLifecycleStubs:
         mock_docker._db = None
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
+        mock_docker.get_compose_file = MagicMock(return_value=None)
+        mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(return_value="container-abc-123")
@@ -496,12 +502,78 @@ class TestPreviewLifecycleStubs:
             )
             labels_pr20 = mock_docker.start_container.call_args[0][2]
 
-        assert "traefik.http.routers.preview-10.rule" in labels_pr10
-        assert "traefik.http.services.preview-10.loadbalancer.server.port" in labels_pr10
-        assert "traefik.http.routers.preview-20.rule" in labels_pr20
-        assert "traefik.http.services.preview-20.loadbalancer.server.port" in labels_pr20
+        assert "traefik.http.routers.preview-ownerrepo-10.rule" in labels_pr10
+        assert (
+            "traefik.http.services.preview-ownerrepo-10.loadbalancer.server.port"
+            in labels_pr10
+        )
+        assert "traefik.http.routers.preview-ownerrepo-20.rule" in labels_pr20
+        assert (
+            "traefik.http.services.preview-ownerrepo-20.loadbalancer.server.port"
+            in labels_pr20
+        )
         assert "traefik.http.routers.preview.rule" not in labels_pr10
         assert "traefik.http.routers.preview.rule" not in labels_pr20
+
+    @pytest.mark.asyncio
+    async def test_same_pr_number_across_repos_gets_unique_routers(
+        self, settings: Settings, tmp_path: MagicMock
+    ) -> None:
+        """PR numbers are per-repo: two repos' PR #7 must not share Traefik
+        routers/Host rules (they would otherwise overwrite each other)."""
+        service = GitHubService(settings)
+
+        seen_labels: list[dict] = []
+
+        async def fake_start(image, name, labels, pr_number=0):
+            seen_labels.append(labels)
+            return f"container-{len(seen_labels)}"
+
+        def make_mock():
+            mock_docker = MagicMock()
+            mock_docker._db = None
+            mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
+            mock_docker.has_compose = MagicMock(return_value=False)
+            mock_docker.get_compose_file = MagicMock(return_value=None)
+            mock_docker.get_compose_file.__name__ = "get_compose_file"
+            mock_docker.build_image = AsyncMock(
+                return_value="ephemeral-preview:abc123"
+            )
+            mock_docker._ensure_network = AsyncMock()
+            mock_docker.start_container = AsyncMock(side_effect=fake_start)
+            return mock_docker
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            await service.create_preview(
+                "owner", "repo-a", 7, "main", "sha1",
+                docker_service=make_mock(),
+            )
+            await service.create_preview(
+                "owner", "repo-b", 7, "main", "sha2",
+                docker_service=make_mock(),
+            )
+
+        rules = {
+            key.removeprefix("traefik.http.routers.").removesuffix(".rule")
+            for labels in seen_labels
+            for key in labels
+            if key.endswith(".rule")
+        }
+        hosts = {
+            value
+            for labels in seen_labels
+            for key, value in labels.items()
+            if key.endswith(".rule")
+        }
+
+        assert rules == {"preview-ownerrepo-a-7", "preview-ownerrepo-b-7"}
+        assert hosts == {
+            "Host(`pr-7-ownerrepo-a.ephemeral.local`)",
+            "Host(`pr-7-ownerrepo-b.ephemeral.local`)",
+        }
 
 
 class TestConcurrencyGuard:
@@ -551,6 +623,8 @@ class TestConcurrencyGuard:
         mock_docker._db = MagicMock()  # truthy — activates idempotency path
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
+        mock_docker.get_compose_file = MagicMock(return_value=None)
+        mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
         mock_docker.create_preview_record = AsyncMock(side_effect=fake_create_preview_record)
         mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
@@ -598,6 +672,8 @@ class TestConcurrencyGuard:
         mock_docker._db = None
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
+        mock_docker.get_compose_file = MagicMock(return_value=None)
+        mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.build_image = AsyncMock(side_effect=fake_build)
         mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(side_effect=fake_start)
@@ -612,6 +688,30 @@ class TestConcurrencyGuard:
             )
 
         assert len(call_order) == 4
+
+    @pytest.mark.asyncio
+    async def test_teardown_acquires_per_pr_lock(self, settings: Settings) -> None:
+        """teardown must serialize against create via the same per-(repo, pr)
+        lock, so synchronize events cannot teardown mid-create."""
+        from unittest.mock import patch as mock_patch
+
+        service = GitHubService(settings)
+
+        mock_docker = MagicMock()
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
+        mock_docker.delete_preview_record = AsyncMock()
+
+        with mock_patch(
+            "app.services.github._get_preview_lock",
+            new_callable=AsyncMock,
+            side_effect=_get_preview_lock,
+        ) as lock_mock:
+            await service.teardown_preview(
+                "owner", "repo", 42, docker_service=mock_docker
+            )
+
+        lock_mock.assert_awaited_once_with("owner/repo", 42)
 
     @pytest.mark.asyncio
     async def test_get_preview_lock_returns_same_lock_for_same_pr(self) -> None:

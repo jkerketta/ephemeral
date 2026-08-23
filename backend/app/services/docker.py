@@ -28,26 +28,97 @@ from app.models import PreviewEnvironment
 logger = logging.getLogger(__name__)
 
 NETWORK_NAME = "ephemeral"
-COMPOSE_FILE = "docker-compose.yml"
+# Canonical compose file names in precedence order.
+COMPOSE_FILES: tuple[str, ...] = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+)
 COMPOSE_TIMEOUT = 600
 WEB_LABEL_KEY = "ephemeral.web"
 WEB_LABEL_VALUE = "true"
+HARDEN_LABEL_KEY = "ephemeral.harden"
 
 
-def traefik_labels(pr_number: int, domain: str, port: int) -> dict[str, str]:
-    """Build the per-PR Traefik label set for a preview environment."""
+def preview_hostname(pr_number: int, domain: str, scope: str | None = None) -> str:
+    """Build the preview hostname for a PR.
+
+    ``scope`` (a sanitized repo name) keeps hostnames unique per
+    (repo, PR) — PR numbers are only unique per repository.
+    """
+    if scope:
+        return f"pr-{pr_number}-{scope}.{domain}"
+    return f"pr-{pr_number}.{domain}"
+
+
+def traefik_labels(
+    pr_number: int,
+    domain: str,
+    port: int,
+    scope: str | None = None,
+) -> dict[str, str]:
+    """Build the per-preview Traefik label set for a preview environment.
+
+    Router/service names and Host rules are namespaced with ``scope`` so
+    concurrent previews of different repos can never collide in Traefik.
+    """
+    router = (
+        f"preview-{scope}-{pr_number}" if scope else f"preview-{pr_number}"
+    )
     return {
         "ephemeral.preview": "true",
         "ephemeral.pr": str(pr_number),
         "traefik.enable": "true",
-        f"traefik.http.routers.preview-{pr_number}.rule": (
-            f"Host(`pr-{pr_number}.{domain}`)"
+        f"traefik.http.routers.{router}.rule": (
+            f"Host(`{preview_hostname(pr_number, domain, scope)}`)"
         ),
-        f"traefik.http.routers.preview-{pr_number}.entrypoints": "web",
-        f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": (
+        f"traefik.http.routers.{router}.entrypoints": "web",
+        f"traefik.http.services.{router}.loadbalancer.server.port": (
             str(port)
         ),
     }
+
+
+def find_compose_file(repo_path: Path) -> Path | None:
+    """Return the first canonical compose file under repo_path.
+
+    Precedence: compose.yaml > compose.yml > docker-compose.yml.
+    """
+    for name in COMPOSE_FILES:
+        candidate = Path(repo_path) / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _volumes_from_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Convert container ``Mounts`` into ``containers.run`` volumes kwargs."""
+    volumes: dict[str, Any] = {}
+    for mount in mounts or []:
+        mount_type = mount.get("Type")
+        destination = mount.get("Destination")
+        if mount_type == "volume":
+            source = mount.get("Name")
+        elif mount_type == "bind":
+            source = mount.get("Source")
+        else:
+            continue
+        if not source or not destination:
+            continue
+        mode = mount.get("Mode") or ("rw" if mount.get("RW", True) else "ro")
+        volumes[source] = {"bind": destination, "mode": mode}
+    return volumes
+
+
+def _web_port_from_config(config: dict[str, Any]) -> int | None:
+    """Extract the lowest exposed TCP port from container Config."""
+    exposed = config.get("ExposedPorts") or {}
+    ports = [
+        int(match.group(1))
+        for key in exposed
+        if (match := re.fullmatch(r"(\d+)/tcp", str(key)))
+    ]
+    return min(ports) if ports else None
 
 
 class DockerServiceError(Exception):
@@ -95,16 +166,28 @@ class DockerService:
     # --- Docker Compose stack support (Phase 4) ---
 
     def has_compose(self, repo_path: Path) -> bool:
-        """Return True when the repo contains a docker-compose.yml file."""
-        return (Path(repo_path) / COMPOSE_FILE).is_file()
+        """Return True when the repo contains a canonical compose file."""
+        return find_compose_file(repo_path) is not None
 
-    def compose_up(self, project: str, repo_path: Path) -> list[str]:
+    def get_compose_file(self, repo_path: Path) -> Path | None:
+        """Return the canonical compose file to use for repo_path."""
+        return find_compose_file(repo_path)
+
+    def compose_up(
+        self,
+        project: str,
+        repo_path: Path,
+        compose_file: Path | None = None,
+    ) -> list[str]:
         """Bring up a Compose stack. Runs in thread pool.
 
-        Runs ``docker compose -p <project> up -d --build`` inside
-        ``repo_path``, then returns the stack's container IDs.
+        Runs ``docker compose -p <project> [-f <file>] up -d --build``
+        inside ``repo_path``, then returns the stack's container IDs.
         """
-        up_cmd = ["docker", "compose", "-p", project, "up", "-d", "--build"]
+        cmd_base = ["docker", "compose", "-p", project]
+        if compose_file is not None:
+            cmd_base += ["-f", str(compose_file)]
+        up_cmd = [*cmd_base, "up", "-d", "--build"]
         try:
             subprocess.run(
                 up_cmd,
@@ -124,7 +207,7 @@ class DockerService:
                 f"compose up failed for project '{project}': {stderr.strip()}"
             ) from exc
 
-        ps_cmd = ["docker", "compose", "-p", project, "ps", "-q"]
+        ps_cmd = [*cmd_base, "ps", "-q"]
         try:
             result = subprocess.run(
                 ps_cmd,
@@ -152,9 +235,21 @@ class DockerService:
         )
         return container_ids
 
-    def compose_down(self, project: str) -> None:
-        """Tear down a Compose stack including volumes. Runs in thread pool."""
-        down_cmd = ["docker", "compose", "-p", project, "down", "-v"]
+    def compose_down(
+        self,
+        project: str,
+        compose_file: Path | None = None,
+    ) -> None:
+        """Tear down a Compose stack including volumes. Runs in thread pool.
+
+        When ``compose_file`` is given it is passed explicitly via ``-f``;
+        otherwise Compose falls back to the project metadata stored on the
+        running containers' labels (used by teardown, which has no checkout).
+        """
+        down_cmd = ["docker", "compose", "-p", project]
+        if compose_file is not None:
+            down_cmd += ["-f", str(compose_file)]
+        down_cmd += ["down", "-v"]
         try:
             subprocess.run(
                 down_cmd,
@@ -174,13 +269,23 @@ class DockerService:
             ) from exc
 
     def attach_traefik(
-        self, container_ids: list[str], pr_number: int
+        self,
+        container_ids: list[str],
+        pr_number: int,
+        repo_scope: str | None = None,
     ) -> str:
         """Attach a Compose stack's web service to Traefik. Runs in thread pool.
 
         Docker labels cannot be added after container creation, so the
         web-labeled container is inspected, removed, and recreated with the
-        identical config plus the per-PR Traefik label set.
+        identical config plus the per-preview Traefik label set. The
+        recreated container is reconnected to every network the original
+        belonged to (compose service DNS like ``db`` keeps resolving) and
+        its Cmd/Entrypoint/volumes/WorkingDir/User are preserved.
+
+        Set label ``ephemeral.harden=false`` on the web service to opt out
+        of read_only/user/pids_limit/tmpfs hardening (e.g. for images that
+        need a writable root filesystem).
 
         Returns the preview URL for the PR.
         """
@@ -189,6 +294,7 @@ class DockerService:
         web_container = None
         stack_labels: dict[str, str] = {}
         original_name: str | None = None
+        web_matches = 0
         for cid in container_ids:
             try:
                 container = client.containers.get(cid)
@@ -197,6 +303,7 @@ class DockerService:
                 continue
             labels = dict(container.labels or {})
             if labels.get(WEB_LABEL_KEY) == WEB_LABEL_VALUE:
+                web_matches += 1
                 web_container = container
                 stack_labels = labels
                 original_name = (container.attrs.get("Name") or "").lstrip("/")
@@ -206,52 +313,111 @@ class DockerService:
                 f"No container with label '{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' "
                 f"found in stack for pr={pr_number}"
             )
+        if web_matches > 1:
+            raise DockerServiceError(
+                f"Multiple containers with label "
+                f"'{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' found in stack for "
+                f"pr={pr_number}; exactly one web service is required"
+            )
 
-        config = (web_container.attrs or {}).get("Config", {})
+        attrs = web_container.attrs or {}
+        config = attrs.get("Config") or {}
         image = (
             web_container.image.tags[0]
             if getattr(web_container.image, "tags", None)
             else config.get("Image")
         )
         env = list(config.get("Env") or [])
+        command = list(config.get("Cmd") or []) or None
+        entrypoint = list(config.get("Entrypoint") or []) or None
+        working_dir = config.get("WorkingDir") or None
+        original_user = config.get("User") or None
 
-        labels = {
-            **stack_labels,
-            **traefik_labels(
-                pr_number,
-                self._settings.traefik_domain,
-                self._settings.default_port,
-            ),
+        # Capture BEFORE removing: the new container must rejoin every
+        # original network so compose service DNS (e.g. host "db") resolves.
+        # NETWORK_NAME is skipped here; containers.run attaches it directly.
+        original_networks = [
+            net_name
+            for net_name in (
+                (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+            )
+            if net_name != NETWORK_NAME
+        ]
+
+        port = _web_port_from_config(config) or self._settings.default_port
+
+        run_kwargs: dict[str, Any] = {
+            "name": original_name,
+            "labels": {
+                **stack_labels,
+                **traefik_labels(
+                    pr_number,
+                    self._settings.traefik_domain,
+                    port,
+                    repo_scope,
+                ),
+            },
+            "detach": True,
+            "network": NETWORK_NAME,
+            "environment": env,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
         }
+
+        harden = (
+            stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower() != "false"
+        )
+        if harden:
+            run_kwargs.update(
+                read_only=True,
+                user=original_user or "1000:1000",
+                pids_limit=100,
+                tmpfs={"/tmp": "size=64m"},
+            )
+        elif original_user:
+            run_kwargs["user"] = original_user
+
+        if command is not None:
+            run_kwargs["command"] = command
+        if entrypoint is not None:
+            run_kwargs["entrypoint"] = entrypoint
+        if working_dir:
+            run_kwargs["working_dir"] = working_dir
+
+        volumes = _volumes_from_mounts(attrs.get("Mounts"))
+        if volumes:
+            run_kwargs["volumes"] = volumes
 
         try:
             web_container.stop(timeout=10)
             web_container.remove(force=True)
-            new_container = client.containers.run(
-                image,
-                name=original_name,
-                labels=labels,
-                detach=True,
-                network=NETWORK_NAME,
-                environment=env,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"],
-                read_only=True,
-                user="1000:1000",
-                pids_limit=100,
-                tmpfs={"/tmp": "size=64m"},
-            )
+            new_container = client.containers.run(image, **run_kwargs)
         except DockerException as exc:
             raise DockerServiceError(
                 f"Failed to attach Traefik to stack for pr={pr_number}: {exc}"
             ) from exc
+
+        for net_name in original_networks:
+            try:
+                client.networks.get(net_name).connect(
+                    new_container,
+                    aliases=[original_name] if original_name else None,
+                )
+            except (NotFound, DockerException) as exc:
+                raise DockerServiceError(
+                    f"Failed to reconnect recreated web container to network "
+                    f"'{net_name}' for pr={pr_number}: {exc}"
+                ) from exc
 
         logger.info(
             "Attached Traefik to stack web container %s (pr=%d)",
             new_container.id[:12],
             pr_number,
         )
-        return f"https://pr-{pr_number}.{self._settings.traefik_domain}"
+        return (
+            "https://"
+            + preview_hostname(pr_number, self._settings.traefik_domain, repo_scope)
+        )
 
     def _clone_repo_sync(
         self,

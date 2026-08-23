@@ -13,10 +13,12 @@ import pytest
 from app.config import Settings
 from app.models import PreviewEnvironment
 from app.services.docker import (
-    COMPOSE_FILE,
+    COMPOSE_FILES,
     NETWORK_NAME,
     DockerService,
     DockerServiceError,
+    find_compose_file,
+    preview_hostname,
     traefik_labels,
 )
 from app.services.github import GitHubService
@@ -33,7 +35,7 @@ def settings() -> Settings:
 
 
 class TestHasCompose:
-    """Tests for has_compose detection."""
+    """Tests for has_compose / find_compose_file detection."""
 
     def test_returns_true_when_compose_file_exists(
         self, settings: Settings, tmp_path: Path
@@ -50,8 +52,32 @@ class TestHasCompose:
 
         assert service.has_compose(tmp_path) is False
 
-    def test_compose_file_constant(self) -> None:
-        assert COMPOSE_FILE == "docker-compose.yml"
+    def test_detects_canonical_names_in_precedence_order(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        assert COMPOSE_FILES == (
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yml",
+        )
+
+        # All three present → compose.yaml wins
+        for name in COMPOSE_FILES:
+            (tmp_path / name).write_text("services: {}\n")
+        assert find_compose_file(tmp_path) == tmp_path / "compose.yaml"
+
+        # No compose.yaml → compose.yml wins over docker-compose.yml
+        (tmp_path / "compose.yaml").unlink()
+        assert find_compose_file(tmp_path) == tmp_path / "compose.yml"
+
+        # Only docker-compose.yml left
+        (tmp_path / "compose.yml").unlink()
+        assert find_compose_file(tmp_path) == tmp_path / "docker-compose.yml"
+
+    def test_find_compose_file_returns_none_when_missing(
+        self, tmp_path: Path
+    ) -> None:
+        assert find_compose_file(tmp_path) is None
 
 
 class TestComposeUp:
@@ -87,6 +113,29 @@ class TestComposeUp:
         assert m.call_args_list[0].kwargs["cwd"] == tmp_path
         assert m.call_args_list[0].kwargs["timeout"] == 600
         assert m.call_args_list[0].kwargs["check"] is True
+
+    def test_passes_compose_file_explicitly(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        service = DockerService(settings=settings)
+        compose_file = tmp_path / "compose.yaml"
+        compose_file.write_text("services: {}\n")
+
+        with patch(
+            "app.services.docker.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=b"abc\n", stderr=b""),
+        ) as m:
+            service.compose_up("proj", tmp_path, compose_file)
+
+        up_cmd = m.call_args_list[0].args[0]
+        ps_cmd = m.call_args_list[1].args[0]
+        assert up_cmd[:6] == [
+            "docker", "compose", "-p", "proj", "-f", str(compose_file),
+        ]
+        assert up_cmd[6:] == ["up", "-d", "--build"]
+        assert ps_cmd == [
+            "docker", "compose", "-p", "proj", "-f", str(compose_file), "ps", "-q",
+        ]
 
     def test_raises_on_nonzero_exit(
         self, settings: Settings, tmp_path: Path
@@ -146,6 +195,23 @@ class TestComposeDown:
         cmd = m.call_args.args[0]
         assert cmd == ["docker", "compose", "-p", "ephemeral-pr-7", "down", "-v"]
 
+    def test_down_passes_compose_file_when_given(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        service = DockerService(settings=settings)
+        compose_file = tmp_path / "compose.yml"
+
+        with patch(
+            "app.services.docker.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=b"", stderr=b""),
+        ) as m:
+            service.compose_down("proj", compose_file)
+
+        cmd = m.call_args.args[0]
+        assert cmd == [
+            "docker", "compose", "-p", "proj", "-f", str(compose_file), "down", "-v",
+        ]
+
     def test_raises_on_failure(self, settings: Settings, tmp_path: Path) -> None:
         service = DockerService(settings=settings)
         error = subprocess.CalledProcessError(
@@ -158,7 +224,7 @@ class TestComposeDown:
 
 
 class TestTraefikLabels:
-    """Tests for the shared per-PR Traefik label builder."""
+    """Tests for the shared per-preview Traefik label builder."""
 
     def test_labels_are_namespaced_per_pr(self) -> None:
         labels_10 = traefik_labels(10, "ephemeral.local", 3000)
@@ -178,6 +244,27 @@ class TestTraefikLabels:
         assert labels_10["ephemeral.preview"] == "true"
         assert labels_10["ephemeral.pr"] == "10"
 
+    def test_labels_are_scoped_per_repo_and_pr(self) -> None:
+        """Same PR number on different repos must never collide."""
+        repo_a = traefik_labels(7, "ephemeral.local", 3000, "repo-a")
+        repo_b = traefik_labels(7, "ephemeral.local", 3000, "repo-b")
+
+        assert repo_a["traefik.http.routers.preview-repo-a-7.rule"] == (
+            "Host(`pr-7-repo-a.ephemeral.local`)"
+        )
+        assert repo_b["traefik.http.routers.preview-repo-b-7.rule"] == (
+            "Host(`pr-7-repo-b.ephemeral.local`)"
+        )
+        assert set(repo_a.keys()) != set(repo_b.keys())
+        assert repo_a["ephemeral.pr"] == "7"
+
+    def test_preview_hostname_includes_scope_when_given(self) -> None:
+        assert preview_hostname(7, "ephemeral.local") == "pr-7.ephemeral.local"
+        assert (
+            preview_hostname(7, "ephemeral.local", "myrepo")
+            == "pr-7-myrepo.ephemeral.local"
+        )
+
 
 def _make_container(
     container_id: str,
@@ -185,18 +272,45 @@ def _make_container(
     labels: dict | None = None,
     name: str = "stack-web-1",
     image_tags: list | None = None,
+    networks: dict | None = None,
+    exposed_ports: dict | None = None,
+    cmd: list | None = None,
+    entrypoint: list | None = None,
+    working_dir: str | None = None,
+    user: str | None = None,
+    mounts: list | None = None,
 ) -> MagicMock:
     """Build a mock docker Container as returned by client.containers.get."""
+    config: dict = {
+        "Image": image_tags[0] if image_tags else "stack-web:latest",
+        "Env": ["NODE_ENV=production", "PORT=3000"],
+        "Cmd": ["node", "server.js"],
+    }
+    if exposed_ports is not None:
+        config["ExposedPorts"] = exposed_ports
+    if entrypoint is not None:
+        config["Entrypoint"] = entrypoint
+    if cmd is not None:
+        config["Cmd"] = cmd
+    if working_dir is not None:
+        config["WorkingDir"] = working_dir
+    if user is not None:
+        config["User"] = user
+
     container = MagicMock()
     container.id = container_id
     container.labels = labels or {}
     container.attrs = {
         "Name": f"/{name}",
-        "Config": {
-            "Image": image_tags[0] if image_tags else "stack-web:latest",
-            "Env": ["NODE_ENV=production", "PORT=3000"],
-            "Cmd": ["node", "server.js"],
+        "Config": config,
+        "NetworkSettings": {
+            "Networks": (
+                networks
+                if networks is not None
+                else {f"proj_default": {"Aliases": [name]}}
+            )
         },
+        "Mounts": mounts or [],
     }
     container.image.tags = image_tags or ["stack-web:latest"]
     return container
@@ -220,6 +334,7 @@ class TestAttachTraefik:
             },
             name="ephemeral-pr-7-web-1",
             image_tags=["testapp-web:latest"],
+            networks={"ephemeral-pr-7_default": {"Aliases": ["web"]}},
         )
 
         mock_client = MagicMock()
@@ -227,13 +342,15 @@ class TestAttachTraefik:
         new_container = MagicMock()
         new_container.id = "new-web-id"
         mock_client.containers.run.return_value = new_container
+        project_network = MagicMock()
+        mock_client.networks.get.return_value = project_network
 
         service = DockerService(settings=settings)
         service._client = mock_client
 
-        url = service.attach_traefik(["db-id", "web-id"], 7)
+        url = service.attach_traefik(["db-id", "web-id"], 7, "ownerrepo")
 
-        assert url == "https://pr-7.ephemeral.local"
+        assert url == "https://pr-7-ownerrepo.ephemeral.local"
         web_container.stop.assert_called_once_with(timeout=10)
         web_container.remove.assert_called_once_with(force=True)
 
@@ -246,15 +363,197 @@ class TestAttachTraefik:
 
         labels = run_kwargs["labels"]
         assert labels["ephemeral.web"] == "true"
-        assert labels["traefik.http.routers.preview-7.rule"] == (
-            "Host(`pr-7.ephemeral.local`)"
+        assert labels["traefik.http.routers.preview-ownerrepo-7.rule"] == (
+            "Host(`pr-7-ownerrepo.ephemeral.local`)"
         )
-        assert labels["traefik.http.routers.preview-7.entrypoints"] == "web"
         assert (
-            labels["traefik.http.services.preview-7.loadbalancer.server.port"]
+            labels["traefik.http.routers.preview-ownerrepo-7.entrypoints"] == "web"
+        )
+        assert (
+            labels[
+                "traefik.http.services.preview-ownerrepo-7.loadbalancer.server.port"
+            ]
             == "3000"
         )
         assert labels["ephemeral.pr"] == "7"
+
+    def test_recreated_container_joins_original_networks(
+        self, settings: Settings
+    ) -> None:
+        """Regression: the recreated web container must rejoin the compose
+        network(s), otherwise service DNS like host 'db' NXDOMAINs."""
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+
+        original_networks = {
+            "ephemeral-pr-7_default": {"Aliases": ["web"]},
+            NETWORK_NAME: {},
+        }
+        web_container = _make_container(
+            "web-id",
+            labels={"ephemeral.web": "true"},
+            name="proj-web-1",
+            networks=original_networks,
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_container]
+        new_container = MagicMock()
+        new_container.id = "new-web-id"
+        mock_client.containers.run.return_value = new_container
+        project_net = MagicMock()
+        mock_client.networks.get.side_effect = lambda name: {
+            "ephemeral-pr-7_default": project_net,
+        }[name]
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        service.attach_traefik(["web-id"], 7)
+
+        # The compose default network is reconnected with the old alias;
+        # NETWORK_NAME needs no reconnect (containers.run attached it).
+        mock_client.networks.get.assert_called_once_with("ephemeral-pr-7_default")
+        project_net.connect.assert_called_once_with(
+            new_container, aliases=["proj-web-1"]
+        )
+
+    def test_preserves_cmd_entrypoint_workdir_user_and_volumes(
+        self, settings: Settings
+    ) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+
+        web_container = _make_container(
+            "web-id",
+            labels={"ephemeral.web": "true"},
+            cmd=["node", "custom.js"],
+            entrypoint=["docker-entrypoint.sh"],
+            working_dir="/srv/app",
+            user="1000:1000",
+            mounts=[
+                {
+                    "Type": "volume",
+                    "Name": "proj_data",
+                    "Destination": "/data",
+                    "Mode": "",
+                    "RW": True,
+                },
+                {
+                    "Type": "bind",
+                    "Source": "/host/logs",
+                    "Destination": "/logs",
+                    "Mode": "",
+                    "RW": False,
+                },
+                {"Type": "tmpfs", "Destination": "/cache"},  # skipped
+            ],
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_container]
+        mock_client.containers.run.return_value = MagicMock()
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        service.attach_traefik(["web-id"], 7)
+
+        run_kwargs = mock_client.containers.run.call_args.kwargs
+        assert run_kwargs["command"] == ["node", "custom.js"]
+        assert run_kwargs["entrypoint"] == ["docker-entrypoint.sh"]
+        assert run_kwargs["working_dir"] == "/srv/app"
+        assert run_kwargs["volumes"] == {
+            "proj_data": {"bind": "/data", "mode": "rw"},
+            "/host/logs": {"bind": "/logs", "mode": "ro"},
+        }
+
+    def test_detects_port_from_exposed_ports(self, settings: Settings) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 9999  # must be overridden by ExposedPorts
+
+        web_container = _make_container(
+            "web-id",
+            labels={"ephemeral.web": "true"},
+            exposed_ports={"8080/tcp": {}, "9090/udp": {}},
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_container]
+        mock_client.containers.run.return_value = MagicMock()
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        url = service.attach_traefik(["web-id"], 7, "repo")
+
+        assert url == "https://pr-7-repo.ephemeral.local"
+        labels = mock_client.containers.run.call_args.kwargs["labels"]
+        assert (
+            labels["traefik.http.services.preview-repo-7.loadbalancer.server.port"]
+            == "8080"
+        )
+
+    def test_falls_back_to_default_port_without_exposed_ports(
+        self, settings: Settings
+    ) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 4321
+
+        web_container = _make_container(
+            "web-id", labels={"ephemeral.web": "true"}
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_container]
+        mock_client.containers.run.return_value = MagicMock()
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        service.attach_traefik(["web-id"], 7)
+
+        labels = mock_client.containers.run.call_args.kwargs["labels"]
+        assert (
+            labels["traefik.http.services.preview-7.loadbalancer.server.port"]
+            == "4321"
+        )
+
+    def test_harden_label_false_skips_read_only_hardening(
+        self, settings: Settings
+    ) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+
+        hardened = _make_container(
+            "hardened-id", labels={"ephemeral.web": "true"}
+        )
+        relaxed = _make_container(
+            "relaxed-id",
+            labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
+            user="node",
+        )
+
+        for web in (hardened, relaxed):
+            mock_client = MagicMock()
+            mock_client.containers.get.side_effect = [web]
+            mock_client.containers.run.return_value = MagicMock()
+            service = DockerService(settings=settings)
+            service._client = mock_client
+            service.attach_traefik(["x"], 7)
+
+            if web is hardened:
+                kwargs = mock_client.containers.run.call_args.kwargs
+                assert kwargs["read_only"] is True
+                assert kwargs["user"] == "1000:1000"
+                assert kwargs["pids_limit"] == 100
+                assert kwargs["tmpfs"] == {"/tmp": "size=64m"}
+            else:
+                kwargs = mock_client.containers.run.call_args.kwargs
+                assert "read_only" not in kwargs
+                assert "pids_limit" not in kwargs
+                assert "tmpfs" not in kwargs
+                assert kwargs["user"] == "node"  # original User preserved
 
     def test_raises_when_no_web_labeled_container(
         self, settings: Settings
@@ -273,6 +572,30 @@ class TestAttachTraefik:
 
         mock_client.containers.run.assert_not_called()
         db_container.stop.assert_not_called()
+
+    def test_raises_when_multiple_web_labeled_containers(
+        self, settings: Settings
+    ) -> None:
+        """Two ephemeral.web=true services must fail loudly, not last-wins."""
+        web_one = _make_container(
+            "web-one-id", labels={"ephemeral.web": "true"}, name="web-a"
+        )
+        web_two = _make_container(
+            "web-two-id", labels={"ephemeral.web": "true"}, name="web-b"
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_one, web_two]
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        with pytest.raises(DockerServiceError, match="Multiple containers"):
+            service.attach_traefik(["web-one-id", "web-two-id"], 7)
+
+        mock_client.containers.run.assert_not_called()
+        web_one.stop.assert_not_called()
+        web_two.stop.assert_not_called()
 
     def test_missing_container_ids_are_skipped(self, settings: Settings) -> None:
         from docker.errors import NotFound
@@ -301,15 +624,18 @@ class TestAttachTraefik:
 
 
 CLONE_DIR = Path("/tmp/ephemeral-test-clone")
+COMPOSE_FILE_PATH = CLONE_DIR / "compose.yaml"
+STACK_PROJECT = "ephemeral-pr-42-ownerrepo"
 
 
-def _make_docker_mock(*, has_compose: bool) -> MagicMock:
+def _make_docker_mock(*, compose_file: Path | None) -> MagicMock:
     """Build a mock DockerService wired for create_preview tests."""
     mock_docker = MagicMock()
     mock_docker._db = None
     mock_docker.clone_repo = AsyncMock(return_value=CLONE_DIR)
-    mock_docker.has_compose = MagicMock(return_value=has_compose)
-    mock_docker.has_compose.__name__ = "has_compose"
+    mock_docker._ensure_network = AsyncMock()
+    mock_docker.get_compose_file = MagicMock(return_value=compose_file)
+    mock_docker.get_compose_file.__name__ = "get_compose_file"
     return mock_docker
 
 
@@ -354,10 +680,10 @@ class TestCreatePreviewStackPath:
     ) -> None:
         service = GitHubService(settings)
 
-        mock_docker = _make_docker_mock(has_compose=True)
+        mock_docker = _make_docker_mock(compose_file=COMPOSE_FILE_PATH)
         mock_docker.compose_up = MagicMock(return_value=["c1", "c2"])
         mock_docker.attach_traefik = MagicMock(
-            return_value="https://pr-42.ephemeral.local"
+            return_value="https://pr-42-ownerrepo.ephemeral.local"
         )
         mock_docker.build_image = AsyncMock()
         mock_docker.start_container = AsyncMock()
@@ -372,15 +698,50 @@ class TestCreatePreviewStackPath:
             )
 
         assert result["status"] == "created"
-        assert result["preview_url"] == "https://pr-42.ephemeral.local"
+        assert result["preview_url"] == "https://pr-42-ownerrepo.ephemeral.local"
         mock_docker.clone_repo.assert_called_once_with(
             "https://github.com/owner/repo.git", "feature/x", "sha1", ANY
         )
-        mock_docker.has_compose.assert_called_once_with(CLONE_DIR)
-        mock_docker.compose_up.assert_called_once_with("ephemeral-pr-42", CLONE_DIR)
-        mock_docker.attach_traefik.assert_called_once_with(["c1", "c2"], 42)
+        mock_docker.get_compose_file.assert_called_once_with(CLONE_DIR)
+        # Repo-scoped compose project (PR numbers collide across repos).
+        mock_docker.compose_up.assert_called_once_with(
+            STACK_PROJECT, CLONE_DIR, COMPOSE_FILE_PATH
+        )
+        mock_docker._ensure_network.assert_awaited_once()
+        mock_docker.attach_traefik.assert_called_once_with(
+            ["c1", "c2"], 42, "ownerrepo"
+        )
         mock_docker.build_image.assert_not_called()
         mock_docker.start_container.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_preview_failure_cleans_up_stack(
+        self, settings: Settings
+    ) -> None:
+        """If attach_traefik raises after bring-up, the stack must be torn
+        down best-effort — no DB record exists yet to trigger teardown later."""
+        from app.services.docker import DockerServiceError
+
+        service = GitHubService(settings)
+
+        mock_docker = _make_docker_mock(compose_file=COMPOSE_FILE_PATH)
+        mock_docker.compose_up = MagicMock(return_value=["c1", "c2"])
+        mock_docker.attach_traefik = MagicMock(
+            side_effect=DockerServiceError("boom")
+        )
+        mock_docker.compose_down = MagicMock()
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+        ):
+            result = await service.create_preview(
+                "owner", "repo", 42, "feature/x", "sha1",
+                docker_service=mock_docker,
+            )
+
+        assert result["status"] == "failed"
+        mock_docker.compose_down.assert_called_once_with(STACK_PROJECT)
 
     @pytest.mark.asyncio
     async def test_create_preview_single_image_when_no_compose(
@@ -388,9 +749,8 @@ class TestCreatePreviewStackPath:
     ) -> None:
         service = GitHubService(settings)
 
-        mock_docker = _make_docker_mock(has_compose=False)
+        mock_docker = _make_docker_mock(compose_file=None)
         mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:sha1")
-        mock_docker._ensure_network = AsyncMock()
         mock_docker.start_container = AsyncMock(return_value="container-abc-123")
         mock_docker.compose_up = MagicMock()
         mock_docker.attach_traefik = MagicMock()
@@ -415,6 +775,8 @@ class TestCreatePreviewStackPath:
         mock_docker.start_container.assert_called_once()
         mock_docker.compose_up.assert_not_called()
         mock_docker.attach_traefik.assert_not_called()
+        labels = mock_docker.start_container.call_args[0][2]
+        assert "traefik.http.routers.preview-ownerrepo-42.rule" in labels
 
     @pytest.mark.asyncio
     async def test_sync_calls_are_offloaded_to_executor(
@@ -432,11 +794,11 @@ class TestCreatePreviewStackPath:
 
         fake_loop = SimpleNamespace(run_in_executor=spying_run_in_executor)
 
-        mock_docker = _make_docker_mock(has_compose=True)
+        mock_docker = _make_docker_mock(compose_file=COMPOSE_FILE_PATH)
         mock_docker.compose_up = MagicMock(return_value=["c1"])
         mock_docker.compose_up.__name__ = "compose_up"
         mock_docker.attach_traefik = MagicMock(
-            return_value="https://pr-42.ephemeral.local"
+            return_value="https://pr-42-ownerrepo.ephemeral.local"
         )
         mock_docker.attach_traefik.__name__ = "attach_traefik"
 
@@ -453,7 +815,7 @@ class TestCreatePreviewStackPath:
                 docker_service=mock_docker,
             )
 
-        assert "has_compose" in offloaded
+        assert "get_compose_file" in offloaded
         assert "compose_up" in offloaded
         assert "attach_traefik" in offloaded
 
@@ -488,7 +850,8 @@ class TestTeardownStackBranch:
             )
 
         assert result["status"] == "torn_down"
-        mock_docker.compose_down.assert_called_once_with("ephemeral-pr-42")
+        # Repo-scoped project name, matching create_preview.
+        mock_docker.compose_down.assert_called_once_with(STACK_PROJECT)
         mock_docker.stop_container.assert_not_called()
         mock_docker.delete_preview_record.assert_called_once_with(42, "owner/repo")
 

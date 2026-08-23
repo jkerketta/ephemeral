@@ -91,10 +91,11 @@ Copy `.env.example` to `.env` and fill in your GitHub App values (`GITHUB_APP_ID
 
 ## Compose apps supported
 
-If your repo has a `compose.yaml`, `compose.yml`, or `docker-compose.yml`,
-Ephemeral brings the whole stack up with
-`docker compose -p ephemeral-pr-{n}-{repo} up -d --build` and routes traffic to
-the service you mark with the `ephemeral.web=true` label:
+If your repo has a compose file (detected in precedence order `compose.yaml` >
+`compose.yml` > `docker-compose.yml`), Ephemeral brings the whole stack up with
+`docker compose -p ephemeral-pr-{n}-{sanitized-repo} -f <file> up -d --build`
+and routes traffic to the service you mark with the `ephemeral.web=true`
+label:
 
 ```yaml
 services:
@@ -106,8 +107,8 @@ services:
     image: postgres:16-alpine
 ```
 
-Teardown runs `docker compose -p ephemeral-pr-{n}-{repo} down -v`, so volumes do
-not outlive the PR. A working example lives in
+Teardown runs `docker compose -p ephemeral-pr-{n}-{sanitized-repo} down -v`,
+so volumes do not outlive the PR. A working example lives in
 [`testapp/`](./testapp) (Next.js + Prisma + Postgres), also mirrored at
 [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app).
 Repos without a compose file keep using the single-Dockerfile flow unchanged.

@@ -411,11 +411,13 @@ class TestAttachTraefik:
 
         service.attach_traefik(["web-id"], 7)
 
-        # The compose default network is reconnected with the old alias;
-        # NETWORK_NAME needs no reconnect (containers.run attached it).
+        # The compose default network is reconnected with the original
+        # aliases (service DNS like "web" must keep resolving) plus the
+        # container-name alias; NETWORK_NAME needs no reconnect
+        # (containers.run attached it).
         mock_client.networks.get.assert_called_once_with("ephemeral-pr-7_default")
         project_net.connect.assert_called_once_with(
-            new_container, aliases=["proj-web-1"]
+            new_container, aliases=["web", "proj-web-1"]
         )
 
     def test_preserves_cmd_entrypoint_workdir_user_and_volumes(
@@ -741,6 +743,40 @@ class TestCreatePreviewStackPath:
             )
 
         assert result["status"] == "failed"
+        mock_docker.compose_down.assert_called_once_with(STACK_PROJECT)
+
+    @pytest.mark.asyncio
+    async def test_create_preview_db_failure_cleans_up_stack(
+        self, settings: Settings
+    ) -> None:
+        """Regression: a non-Docker failure after successful bring-up
+        (e.g. create_preview_record raising) must still tear the stack down —
+        no orphaned containers, and the original error propagates."""
+        service = GitHubService(settings)
+
+        mock_docker = _make_docker_mock(compose_file=COMPOSE_FILE_PATH)
+        mock_docker._db = MagicMock()
+        mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
+        mock_docker.compose_up = MagicMock(return_value=["c1", "c2"])
+        mock_docker.attach_traefik = MagicMock(
+            return_value="https://pr-42-ownerrepo.ephemeral.local"
+        )
+        mock_docker.create_preview_record = AsyncMock(
+            side_effect=RuntimeError("db down")
+        )
+        mock_docker.update_preview_status = AsyncMock()
+        mock_docker.compose_down = MagicMock()
+
+        with (
+            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
+            patch.object(service, "create_commit_status", new_callable=AsyncMock),
+            pytest.raises(RuntimeError, match="db down"),
+        ):
+            await service.create_preview(
+                "owner", "repo", 42, "feature/x", "sha1",
+                docker_service=mock_docker,
+            )
+
         mock_docker.compose_down.assert_called_once_with(STACK_PROJECT)
 
     @pytest.mark.asyncio

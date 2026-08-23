@@ -280,8 +280,9 @@ class DockerService:
         web-labeled container is inspected, removed, and recreated with the
         identical config plus the per-preview Traefik label set. The
         recreated container is reconnected to every network the original
-        belonged to (compose service DNS like ``db`` keeps resolving) and
-        its Cmd/Entrypoint/volumes/WorkingDir/User are preserved.
+        belonged to with its original aliases (compose service DNS like
+        ``db`` keeps resolving) and its Cmd/Entrypoint/volumes/WorkingDir/
+        User are preserved.
 
         Set label ``ephemeral.harden=false`` on the web service to opt out
         of read_only/user/pids_limit/tmpfs hardening (e.g. for images that
@@ -334,15 +335,23 @@ class DockerService:
         original_user = config.get("User") or None
 
         # Capture BEFORE removing: the new container must rejoin every
-        # original network so compose service DNS (e.g. host "db") resolves.
-        # NETWORK_NAME is skipped here; containers.run attaches it directly.
-        original_networks = [
-            net_name
-            for net_name in (
-                (attrs.get("NetworkSettings") or {}).get("Networks") or {}
-            )
-            if net_name != NETWORK_NAME
-        ]
+        # original network so compose service DNS (e.g. host "db") resolves,
+        # keeping each network's original aliases. NETWORK_NAME is skipped
+        # here; containers.run attaches it directly. The container-name alias
+        # is re-added because the recreated container reuses that name.
+        networks_attrs = (
+            (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        )
+        original_networks: dict[str, list[str]] = {}
+        for net_name, net_config in networks_attrs.items():
+            if net_name == NETWORK_NAME:
+                continue
+            aliases = [
+                alias for alias in ((net_config or {}).get("Aliases") or []) if alias
+            ]
+            if original_name and original_name not in aliases:
+                aliases.append(original_name)
+            original_networks[net_name] = aliases
 
         port = _web_port_from_config(config) or self._settings.default_port
 
@@ -397,11 +406,11 @@ class DockerService:
                 f"Failed to attach Traefik to stack for pr={pr_number}: {exc}"
             ) from exc
 
-        for net_name in original_networks:
+        for net_name, aliases in original_networks.items():
             try:
                 client.networks.get(net_name).connect(
                     new_container,
-                    aliases=[original_name] if original_name else None,
+                    aliases=aliases or None,
                 )
             except (NotFound, DockerException) as exc:
                 raise DockerServiceError(

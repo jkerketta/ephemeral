@@ -506,6 +506,32 @@ class GitHubService:
 
                 return {"status": "failed", "message": "Preview creation failed"}
 
+            except Exception:
+                # Non-Docker failure after bring-up succeeded (e.g. the DB
+                # persist raised): the stack must not orphan. Tear it down
+                # best-effort, then let the original error propagate.
+                logger.exception(
+                    "Unexpected error creating preview for pr=%d", pr_number
+                )
+
+                if is_stack and project is not None:
+                    try:
+                        await loop.run_in_executor(
+                            None,
+                            docker_service.compose_down,
+                            project,
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort cleanup
+                        logger.warning(
+                            "Best-effort compose down failed for project=%s "
+                            "(pr=%d); stack may be orphaned",
+                            project,
+                            pr_number,
+                            exc_info=True,
+                        )
+
+                raise
+
     async def teardown_preview(
         self,
         owner: str,

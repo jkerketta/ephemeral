@@ -1,7 +1,15 @@
-"""GitHub webhook receiver endpoint."""
+"""GitHub webhook receiver endpoint.
+
+GitHub marks a delivery as failed unless the server responds within 10
+seconds, so heavy pull_request processing (clone + build + start, often
+minutes) is handed off to a tracked background task and acknowledged
+with 202 immediately after signature verification.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 from typing import Any
 
@@ -18,6 +26,47 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _github_service: GitHubService | None = None
+
+# Background tasks for in-flight PR event processing. Holding strong
+# references keeps them from being garbage-collected mid-build.
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _on_background_done(
+    task: asyncio.Task[None],
+    *,
+    repository_full_name: str | None,
+    pr_number: int | None,
+) -> None:
+    """Discard a finished background task and log any failure."""
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "Background webhook processing failed for repo=%s pr=%s",
+            repository_full_name,
+            pr_number,
+            exc_info=exc,
+        )
+
+
+def _spawn_pr_processing(event: WebhookEvent) -> None:
+    """Process a PR event in a tracked background task.
+
+    The per-(repo, pr) lock and idempotency checks live inside the
+    pipeline itself, so serialization semantics are preserved here.
+    """
+    task = asyncio.create_task(handle_pull_request(event))
+    _background_tasks.add(task)
+    task.add_done_callback(
+        functools.partial(
+            _on_background_done,
+            repository_full_name=event.repository_full_name,
+            pr_number=event.pr_number,
+        )
+    )
 
 
 def get_github_service() -> GitHubService:
@@ -157,10 +206,18 @@ async def receive_webhook(
 
     event = parse_webhook_event(event_type, payload)
 
-    handler_result: dict[str, str]
     if event_type == "pull_request":
-        handler_result = await handle_pull_request(event)
-    elif event_type == "installation":
+        _spawn_pr_processing(event)
+        return JSONResponse(
+            status_code=202,
+            content=WebhookResponse(
+                status="accepted",
+                event_type=event_type,
+                message="Event accepted for background processing",
+            ).model_dump(),
+        )
+
+    if event_type == "installation":
         handler_result = await handle_installation(event)
     else:
         handler_result = {

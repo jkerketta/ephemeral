@@ -1,2 +1,433 @@
 <!DOCTYPE html>
-<html><body><h1>Ephemeral Frontend - Coming in Phase 4</h1></body></html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Ephemeral — self-hosted PR preview environments. Every pull request gets a live, disposable environment, automatically.">
+  <title>Ephemeral — Disposable preview environments for every pull request</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --bg-raised: #11151f;
+      --bg-code: #0d1117;
+      --border: #1f2633;
+      --border-bright: #2c3648;
+      --text: #e6edf3;
+      --text-dim: #8b98a9;
+      --text-faint: #5c6875;
+      --accent: #4ade80;
+      --accent-dim: rgba(74, 222, 128, 0.12);
+      --violet: #a78bfa;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        "Liberation Mono", monospace;
+    }
+
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* ---------- Nav ---------- */
+    nav {
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      background: rgba(11, 14, 20, 0.85);
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+    nav .container {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      text-decoration: none;
+      color: var(--text);
+    }
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--violet) 100%);
+      opacity: 0.9;
+    }
+    nav a.nav-cta {
+      color: var(--bg);
+      background: var(--accent);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      transition: filter 120ms ease;
+    }
+    nav a.nav-cta:hover { filter: brightness(1.1); }
+
+    /* ---------- Hero ---------- */
+    .hero {
+      padding: 96px 0 72px;
+      text-align: center;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: -40% -20% auto;
+      height: 130%;
+      background:
+        radial-gradient(600px 300px at 30% 20%, rgba(74, 222, 128, 0.08), transparent),
+        radial-gradient(600px 300px at 70% 10%, rgba(167, 139, 250, 0.08), transparent);
+      pointer-events: none;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text-dim);
+      border: 1px solid var(--border-bright);
+      border-radius: 999px;
+      padding: 5px 14px;
+      margin-bottom: 28px;
+      background: var(--bg-raised);
+    }
+    .badge .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px var(--accent);
+    }
+    .hero h1 {
+      font-size: clamp(2.4rem, 6vw, 4rem);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      font-weight: 800;
+    }
+    .hero h1 .grad {
+      background: linear-gradient(90deg, var(--accent), var(--violet));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero p.tagline {
+      margin: 20px auto 0;
+      max-width: 640px;
+      font-size: clamp(1.05rem, 2vw, 1.25rem);
+      color: var(--text-dim);
+    }
+
+    /* ---------- Install block ---------- */
+    .install-wrap {
+      margin: 40px auto 0;
+      max-width: 620px;
+      text-align: left;
+    }
+    .install-box {
+      display: flex;
+      align-items: stretch;
+      background: var(--bg-code);
+      border: 1px solid var(--border-bright);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .install-box code {
+      flex: 1;
+      padding: 16px 18px;
+      font-size: 14px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow-x: auto;
+    }
+    .install-box code .prompt { color: var(--text-faint); user-select: none; }
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      border: none;
+      border-left: 1px solid var(--border-bright);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 18px;
+      cursor: pointer;
+      transition: color 120ms ease, background 120ms ease;
+    }
+    .copy-btn:hover { color: var(--text); background: #161c29; }
+    .copy-btn.copied { color: var(--accent); }
+    .install-note {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--text-faint);
+    }
+
+    /* ---------- Features ---------- */
+    section { padding: 72px 0; }
+    .section-title {
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      letter-spacing: -0.02em;
+      text-align: center;
+      margin-bottom: 40px;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 24px;
+      transition: border-color 150ms ease, transform 150ms ease;
+    }
+    .card:hover { border-color: var(--border-bright); transform: translateY(-2px); }
+    .card .icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      background: var(--accent-dim);
+      margin-bottom: 18px;
+    }
+    .card h3 { font-size: 1.05rem; margin-bottom: 8px; letter-spacing: -0.01em; }
+    .card p { color: var(--text-dim); font-size: 0.95rem; }
+
+    /* ---------- How it works ---------- */
+    .how { background: var(--bg-raised); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 18px;
+    }
+    .step {
+      text-align: center;
+      padding: 18px 10px;
+    }
+    .step .glyph {
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 14px;
+      display: grid;
+      place-items: center;
+      border-radius: 12px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-bright);
+    }
+    .step h4 { font-size: 0.95rem; margin-bottom: 6px; }
+    .step p { font-size: 0.83rem; color: var(--text-dim); }
+
+    /* ---------- Footer ---------- */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 40px;
+    }
+    footer .container {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+      text-align: center;
+      color: var(--text-faint);
+      font-size: 13.5px;
+    }
+    footer a { color: var(--text-dim); text-decoration: none; }
+    footer a:hover { color: var(--accent); }
+
+    @media (max-width: 640px) {
+      .hero { padding: 64px 0 48px; }
+      .install-box { flex-direction: column; }
+      .install-box code { white-space: normal; word-break: break-all; }
+      .copy-btn {
+        border-left: none;
+        border-top: 1px solid var(--border-bright);
+        justify-content: center;
+        padding: 12px;
+      }
+      section { padding: 56px 0; }
+    }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="container">
+      <a class="brand" href="#">
+        <span class="brand-mark" aria-hidden="true"></span>
+        Ephemeral
+      </a>
+      <a class="nav-cta" href="#install">Get started</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="container">
+      <span class="badge"><span class="dot"></span> Self-hosted · Open workflow · No vendor lock-in</span>
+      <h1>Every PR gets its own<br><span class="grad">live environment</span></h1>
+      <p class="tagline">Every pull request gets a live, disposable environment — automatically.</p>
+
+      <div class="install-wrap" id="install">
+        <div class="install-box">
+          <code id="install-command" data-command="git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh"><span class="prompt">$ </span>git clone https://github.com/jkerketta/ephemeral.git &amp;&amp; cd ephemeral &amp;&amp; ./installer/install.sh</code>
+          <button class="copy-btn" id="copy-button" type="button" aria-label="Copy install command">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span id="copy-label">Copy</span>
+          </button>
+        </div>
+        <p class="install-note">Requires Docker Desktop (macOS) or Docker Engine (Linux). Read the installer before running it — that's good practice.</p>
+      </div>
+    </div>
+  </header>
+
+  <section>
+    <div class="container">
+      <h2 class="section-title">Why Ephemeral</h2>
+      <div class="cards">
+        <div class="card">
+          <div class="icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="18" cy="18" r="3"/>
+              <circle cx="6" cy="6" r="3"/>
+              <path d="M6 21V9a9 9 0 0 0 9 9"/>
+            </svg>
+          </div>
+          <h3>Auto previews per PR</h3>
+          <p>A webhook fires on every pull request. Ephemeral builds the branch, spins up an isolated container, and routes it to a unique URL — no manual steps, no waiting for a shared staging slot.</p>
+        </div>
+        <div class="card">
+          <div class="icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/>
+            </svg>
+          </div>
+          <h3>Zero cloud dependency</h3>
+          <p>Runs entirely on your own hardware with Docker and Traefik. Your code, database seeds, and secrets never leave your network — and there's no per-preview bill at the end of the month.</p>
+        </div>
+        <div class="card">
+          <div class="icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+              <line x1="10" y1="11" x2="10" y2="17"/>
+              <line x1="14" y1="11" x2="14" y2="17"/>
+            </svg>
+          </div>
+          <h3>Auto teardown</h3>
+          <p>Merged or closed? The environment is destroyed and its resources reclaimed the moment it's no longer needed. Nothing lingers, nothing rots, nothing accumulates surprise costs.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="how">
+    <div class="container">
+      <h2 class="section-title">How it works</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="glyph" aria-hidden="true">🪝</div>
+          <h4>Webhook</h4>
+          <p>GitHub App notifies Ephemeral on open &amp; sync</p>
+        </div>
+        <div class="step">
+          <div class="glyph" aria-hidden="true">📦</div>
+          <h4>Build</h4>
+          <p>PR branch is built into a tagged image</p>
+        </div>
+        <div class="step">
+          <div class="glyph" aria-hidden="true">🧭</div>
+          <h4>Route</h4>
+          <p>Traefik exposes it at a unique URL</p>
+        </div>
+        <div class="step">
+          <div class="glyph" aria-hidden="true">💬</div>
+          <h4>Comment</h4>
+          <p>The preview link lands on the PR</p>
+        </div>
+        <div class="step">
+          <div class="glyph" aria-hidden="true">🧹</div>
+          <h4>Teardown</h4>
+          <p>Closed PRs are cleaned up automatically</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="container">
+      <p>Ephemeral is a private, self-hosted project.</p>
+      <p><a href="https://github.com/jkerketta/ephemeral">github.com/jkerketta/ephemeral</a></p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var button = document.getElementById("copy-button");
+      var label = document.getElementById("copy-label");
+      var command = document.getElementById("install-command").getAttribute("data-command");
+      var resetTimer = null;
+
+      function markCopied() {
+        button.classList.add("copied");
+        label.textContent = "Copied!";
+        if (resetTimer) { clearTimeout(resetTimer); }
+        resetTimer = setTimeout(function () {
+          button.classList.remove("copied");
+          label.textContent = "Copy";
+        }, 2000);
+      }
+
+      function fallbackCopy(text) {
+        var area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        try { if (document.execCommand("copy")) { markCopied(); } } catch (err) { /* noop */ }
+        document.body.removeChild(area);
+      }
+
+      button.addEventListener("click", function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(command).then(markCopied, function () {
+            fallbackCopy(command);
+          });
+        } else {
+          fallbackCopy(command);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.database import engine, init_db
 from app.readiness import is_configured
 from app.routers import health, webhook
@@ -45,12 +45,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 settings = get_settings()
 
-app = FastAPI(
-    title="Ephemeral",
-    description="Self-hosted PR sandbox orchestrator",
-    version=settings.app_version,
-    lifespan=lifespan,
-)
 
-app.include_router(health.router)
-app.include_router(webhook.router)
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the FastAPI application.
+
+    The interactive API surface (docs/redoc/openapi) is disabled unless
+    DEBUG is set: the backend sits behind a tunnel and its only public
+    endpoint is the webhook, which needs no schema explorer.
+    """
+    settings = settings or get_settings()
+    expose_docs = settings.debug
+    app = FastAPI(
+        title="Ephemeral",
+        description="Self-hosted PR sandbox orchestrator",
+        version=settings.app_version,
+        lifespan=lifespan,
+        docs_url="/docs" if expose_docs else None,
+        redoc_url="/redoc" if expose_docs else None,
+        openapi_url="/openapi.json" if expose_docs else None,
+    )
+    app.include_router(health.router)
+    app.include_router(webhook.router)
+    return app
+
+
+app = create_app()

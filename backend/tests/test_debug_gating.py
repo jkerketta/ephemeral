@@ -19,3 +19,28 @@ class TestDebugFlag:
         from app.database import engine
 
         assert engine.echo is False
+
+
+class TestDocsGating:
+    """FastAPI's interactive docs must not be publicly exposed."""
+
+    def test_docs_disabled_in_production(self) -> None:
+        from app.main import create_app
+
+        app = create_app(Settings(debug=False))
+        assert app.docs_url is None
+        assert app.redoc_url is None
+        assert app.openapi_url is None
+
+    def test_docs_enabled_in_debug(self) -> None:
+        from app.main import create_app
+
+        app = create_app(Settings(debug=True))
+        assert app.docs_url == "/docs"
+        assert app.redoc_url == "/redoc"
+        assert app.openapi_url == "/openapi.json"
+
+    def test_default_app_has_no_docs(self) -> None:
+        from app.main import app as default_app
+
+        assert default_app.docs_url is None

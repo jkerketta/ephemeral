@@ -149,6 +149,31 @@ def _web_port_from_config(config: dict[str, Any]) -> int | None:
     return min(ports) if ports else None
 
 
+def _sanitize_process_output(
+    raw: bytes | None, *, limit: int = 2000
+) -> str:
+    """Make subprocess output safe for operator logs.
+
+    PR-supplied build output flows through compose stderr into raised
+    errors: strip ANSI escapes/control characters (terminal injection)
+    and keep only a bounded tail (the error is at the end).
+    """
+    if not raw:
+        return ""
+    text = raw.decode(errors="replace")
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = "".join(ch for ch in text if ch.isprintable() or ch in "\n\t")
+    if len(text) > limit:
+        text = "…" + text[-limit:]
+    return text.strip()
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[A-Za-z]"  # CSI sequences
+    r"|\x1b\][^\x07]*\x07"  # OSC sequences (window title etc.)
+)
+
+
 class DockerServiceError(Exception):
     """Base exception for Docker service errors."""
 
@@ -230,9 +255,9 @@ class DockerService:
                 f"after {COMPOSE_TIMEOUT}s"
             ) from exc
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or b"").decode(errors="replace")
             raise DockerServiceError(
-                f"compose up failed for project '{project}': {stderr.strip()}"
+                f"compose up failed for project '{project}': "
+                f"{_sanitize_process_output(exc.stderr)}"
             ) from exc
 
         ps_cmd = [*cmd_base, "ps", "-q"]
@@ -249,9 +274,9 @@ class DockerService:
                 f"docker compose ps for project '{project}' timed out"
             ) from exc
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or b"").decode(errors="replace")
             raise DockerServiceError(
-                f"compose ps failed for project '{project}': {stderr.strip()}"
+                f"compose ps failed for project '{project}': "
+                f"{_sanitize_process_output(exc.stderr)}"
             ) from exc
         container_ids = [
             line.strip()
@@ -291,9 +316,9 @@ class DockerService:
                 f"docker compose down for project '{project}' timed out"
             ) from exc
         except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or b"").decode(errors="replace")
             raise DockerServiceError(
-                f"compose down failed for project '{project}': {stderr.strip()}"
+                f"compose down failed for project '{project}': "
+                f"{_sanitize_process_output(exc.stderr)}"
             ) from exc
 
     def attach_traefik(

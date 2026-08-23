@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,97 @@ from app.models import PreviewEnvironment
 logger = logging.getLogger(__name__)
 
 NETWORK_NAME = "ephemeral"
+# Canonical compose file names in precedence order.
+COMPOSE_FILES: tuple[str, ...] = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+)
+COMPOSE_TIMEOUT = 600
+WEB_LABEL_KEY = "ephemeral.web"
+WEB_LABEL_VALUE = "true"
+HARDEN_LABEL_KEY = "ephemeral.harden"
+
+
+def preview_hostname(pr_number: int, domain: str, scope: str | None = None) -> str:
+    """Build the preview hostname for a PR.
+
+    ``scope`` (a sanitized repo name) keeps hostnames unique per
+    (repo, PR) — PR numbers are only unique per repository.
+    """
+    if scope:
+        return f"pr-{pr_number}-{scope}.{domain}"
+    return f"pr-{pr_number}.{domain}"
+
+
+def traefik_labels(
+    pr_number: int,
+    domain: str,
+    port: int,
+    scope: str | None = None,
+) -> dict[str, str]:
+    """Build the per-preview Traefik label set for a preview environment.
+
+    Router/service names and Host rules are namespaced with ``scope`` so
+    concurrent previews of different repos can never collide in Traefik.
+    """
+    router = (
+        f"preview-{scope}-{pr_number}" if scope else f"preview-{pr_number}"
+    )
+    return {
+        "ephemeral.preview": "true",
+        "ephemeral.pr": str(pr_number),
+        "traefik.enable": "true",
+        f"traefik.http.routers.{router}.rule": (
+            f"Host(`{preview_hostname(pr_number, domain, scope)}`)"
+        ),
+        f"traefik.http.routers.{router}.entrypoints": "web",
+        f"traefik.http.services.{router}.loadbalancer.server.port": (
+            str(port)
+        ),
+    }
+
+
+def find_compose_file(repo_path: Path) -> Path | None:
+    """Return the first canonical compose file under repo_path.
+
+    Precedence: compose.yaml > compose.yml > docker-compose.yml.
+    """
+    for name in COMPOSE_FILES:
+        candidate = Path(repo_path) / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _volumes_from_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Convert container ``Mounts`` into ``containers.run`` volumes kwargs."""
+    volumes: dict[str, Any] = {}
+    for mount in mounts or []:
+        mount_type = mount.get("Type")
+        destination = mount.get("Destination")
+        if mount_type == "volume":
+            source = mount.get("Name")
+        elif mount_type == "bind":
+            source = mount.get("Source")
+        else:
+            continue
+        if not source or not destination:
+            continue
+        mode = mount.get("Mode") or ("rw" if mount.get("RW", True) else "ro")
+        volumes[source] = {"bind": destination, "mode": mode}
+    return volumes
+
+
+def _web_port_from_config(config: dict[str, Any]) -> int | None:
+    """Extract the lowest exposed TCP port from container Config."""
+    exposed = config.get("ExposedPorts") or {}
+    ports = [
+        int(match.group(1))
+        for key in exposed
+        if (match := re.fullmatch(r"(\d+)/tcp", str(key)))
+    ]
+    return min(ports) if ports else None
 
 
 class DockerServiceError(Exception):
@@ -70,52 +163,376 @@ class DockerService:
 
         await asyncio.get_running_loop().run_in_executor(None, _create)
 
-    def _build_image_sync(self, repository: str, branch: str, commit_sha: str) -> str:
-        """Clone a repo and build a Docker image. Runs in thread pool."""
+    # --- Docker Compose stack support (Phase 4) ---
+
+    def has_compose(self, repo_path: Path) -> bool:
+        """Return True when the repo contains a canonical compose file."""
+        return find_compose_file(repo_path) is not None
+
+    def get_compose_file(self, repo_path: Path) -> Path | None:
+        """Return the canonical compose file to use for repo_path."""
+        return find_compose_file(repo_path)
+
+    def compose_up(
+        self,
+        project: str,
+        repo_path: Path,
+        compose_file: Path | None = None,
+    ) -> list[str]:
+        """Bring up a Compose stack. Runs in thread pool.
+
+        Runs ``docker compose -p <project> [-f <file>] up -d --build``
+        inside ``repo_path``, then returns the stack's container IDs.
+        """
+        cmd_base = ["docker", "compose", "-p", project]
+        if compose_file is not None:
+            cmd_base += ["-f", str(compose_file)]
+        up_cmd = [*cmd_base, "up", "-d", "--build"]
+        try:
+            subprocess.run(
+                up_cmd,
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                timeout=COMPOSE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose up for project '{project}' timed out "
+                f"after {COMPOSE_TIMEOUT}s"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose up failed for project '{project}': {stderr.strip()}"
+            ) from exc
+
+        ps_cmd = [*cmd_base, "ps", "-q"]
+        try:
+            result = subprocess.run(
+                ps_cmd,
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose ps for project '{project}' timed out"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose ps failed for project '{project}': {stderr.strip()}"
+            ) from exc
+        container_ids = [
+            line.strip()
+            for line in result.stdout.decode().splitlines()
+            if line.strip()
+        ]
+        logger.info(
+            "Compose project '%s' up with %d containers", project, len(container_ids)
+        )
+        return container_ids
+
+    def compose_down(
+        self,
+        project: str,
+        compose_file: Path | None = None,
+    ) -> None:
+        """Tear down a Compose stack including volumes. Runs in thread pool.
+
+        When ``compose_file`` is given it is passed explicitly via ``-f``;
+        otherwise Compose falls back to the project metadata stored on the
+        running containers' labels (used by teardown, which has no checkout).
+        """
+        down_cmd = ["docker", "compose", "-p", project]
+        if compose_file is not None:
+            down_cmd += ["-f", str(compose_file)]
+        down_cmd += ["down", "-v"]
+        try:
+            subprocess.run(
+                down_cmd,
+                check=True,
+                capture_output=True,
+                timeout=COMPOSE_TIMEOUT,
+            )
+            logger.info("Compose project '%s' torn down with volumes", project)
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose down for project '{project}' timed out"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose down failed for project '{project}': {stderr.strip()}"
+            ) from exc
+
+    def attach_traefik(
+        self,
+        container_ids: list[str],
+        pr_number: int,
+        repo_scope: str | None = None,
+    ) -> str:
+        """Attach a Compose stack's web service to Traefik. Runs in thread pool.
+
+        Docker labels cannot be added after container creation, so the
+        web-labeled container is inspected, removed, and recreated with the
+        identical config plus the per-preview Traefik label set. The
+        recreated container is reconnected to every network the original
+        belonged to with its original aliases (compose service DNS like
+        ``db`` keeps resolving) and its Cmd/Entrypoint/volumes/WorkingDir/
+        User are preserved.
+
+        Set label ``ephemeral.harden=false`` on the web service to opt out
+        of read_only/user/pids_limit/tmpfs hardening (e.g. for images that
+        need a writable root filesystem).
+
+        Returns the preview URL for the PR.
+        """
+        client = self._get_client()
+
+        web_container = None
+        stack_labels: dict[str, str] = {}
+        original_name: str | None = None
+        web_matches = 0
+        for cid in container_ids:
+            try:
+                container = client.containers.get(cid)
+            except NotFound:
+                logger.warning("Stack container %s not found, skipping", cid[:12])
+                continue
+            labels = dict(container.labels or {})
+            if labels.get(WEB_LABEL_KEY) == WEB_LABEL_VALUE:
+                web_matches += 1
+                web_container = container
+                stack_labels = labels
+                original_name = (container.attrs.get("Name") or "").lstrip("/")
+
+        if web_container is None:
+            raise DockerServiceError(
+                f"No container with label '{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' "
+                f"found in stack for pr={pr_number}"
+            )
+        if web_matches > 1:
+            raise DockerServiceError(
+                f"Multiple containers with label "
+                f"'{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' found in stack for "
+                f"pr={pr_number}; exactly one web service is required"
+            )
+
+        attrs = web_container.attrs or {}
+        config = attrs.get("Config") or {}
+        image = (
+            web_container.image.tags[0]
+            if getattr(web_container.image, "tags", None)
+            else config.get("Image")
+        )
+        env = list(config.get("Env") or [])
+        command = list(config.get("Cmd") or []) or None
+        entrypoint = list(config.get("Entrypoint") or []) or None
+        working_dir = config.get("WorkingDir") or None
+        original_user = config.get("User") or None
+
+        # Capture BEFORE removing: the new container must rejoin every
+        # original network so compose service DNS (e.g. host "db") resolves,
+        # keeping each network's original aliases. NETWORK_NAME is skipped
+        # here; containers.run attaches it directly. The container-name alias
+        # is re-added because the recreated container reuses that name.
+        networks_attrs = (
+            (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        )
+        original_networks: dict[str, list[str]] = {}
+        for net_name, net_config in networks_attrs.items():
+            if net_name == NETWORK_NAME:
+                continue
+            aliases = [
+                alias for alias in ((net_config or {}).get("Aliases") or []) if alias
+            ]
+            if original_name and original_name not in aliases:
+                aliases.append(original_name)
+            original_networks[net_name] = aliases
+
+        port = _web_port_from_config(config) or self._settings.default_port
+
+        run_kwargs: dict[str, Any] = {
+            "name": original_name,
+            "labels": {
+                **stack_labels,
+                **traefik_labels(
+                    pr_number,
+                    self._settings.traefik_domain,
+                    port,
+                    repo_scope,
+                ),
+            },
+            "detach": True,
+            "network": NETWORK_NAME,
+            "environment": env,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+        }
+
+        harden = (
+            stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower() != "false"
+        )
+        if harden:
+            run_kwargs.update(
+                read_only=True,
+                user=original_user or "1000:1000",
+                pids_limit=100,
+                tmpfs={"/tmp": "size=64m"},
+            )
+        elif original_user:
+            run_kwargs["user"] = original_user
+
+        if command is not None:
+            run_kwargs["command"] = command
+        if entrypoint is not None:
+            run_kwargs["entrypoint"] = entrypoint
+        if working_dir:
+            run_kwargs["working_dir"] = working_dir
+
+        volumes = _volumes_from_mounts(attrs.get("Mounts"))
+        if volumes:
+            run_kwargs["volumes"] = volumes
+
+        try:
+            web_container.stop(timeout=10)
+            web_container.remove(force=True)
+            new_container = client.containers.run(image, **run_kwargs)
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to attach Traefik to stack for pr={pr_number}: {exc}"
+            ) from exc
+
+        for net_name, aliases in original_networks.items():
+            try:
+                client.networks.get(net_name).connect(
+                    new_container,
+                    aliases=aliases or None,
+                )
+            except (NotFound, DockerException) as exc:
+                raise DockerServiceError(
+                    f"Failed to reconnect recreated web container to network "
+                    f"'{net_name}' for pr={pr_number}: {exc}"
+                ) from exc
+
+        logger.info(
+            "Attached Traefik to stack web container %s (pr=%d)",
+            new_container.id[:12],
+            pr_number,
+        )
+        return (
+            "https://"
+            + preview_hostname(pr_number, self._settings.traefik_domain, repo_scope)
+        )
+
+    def _clone_repo_sync(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        dest: Path,
+    ) -> Path:
+        """Clone a repo branch at a commit into dest. Runs in thread pool."""
+        try:
+            repo = git.Repo.clone_from(
+                repository,
+                str(dest),
+                branch=branch,
+                depth=1,
+            )
+        except git.exc.GitCommandError as exc:
+            raise DockerServiceError(
+                f"Failed to clone repository: {exc}"
+            ) from exc
+
+        try:
+            repo.git.checkout(commit_sha)
+        except git.exc.GitCommandError as exc:
+            raise DockerServiceError(
+                f"Failed to checkout commit {commit_sha}: {exc}"
+            ) from exc
+        return dest
+
+    async def clone_repo(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        dest: Path,
+    ) -> Path:
+        """Clone the PR branch at a commit into dest, returning the path."""
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            self._clone_repo_sync,
+            repository,
+            branch,
+            commit_sha,
+            dest,
+        )
+
+    def _build_image_at(self, repo_path: Path, commit_sha: str) -> str:
+        """Build an image from an existing checkout. Runs in thread pool."""
+        client = self._get_client()
+        image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
+        try:
+            image, build_logs = client.images.build(
+                path=str(repo_path),
+                tag=image_tag,
+                rm=True,
+            )
+            for chunk in build_logs:
+                if "stream" in chunk:
+                    logger.debug("build: %s", chunk["stream"].strip())
+            return image_tag
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to build Docker image: {exc}"
+            ) from exc
+
+    def _build_image_sync(
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        repo_path: Path | None = None,
+    ) -> str:
+        """Build a Docker image, cloning first unless repo_path given.
+
+        Runs in thread pool.
+        """
+        if repo_path is not None:
+            return self._build_image_at(Path(repo_path), commit_sha)
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo_path = Path(tmpdir) / "repo"
-            try:
-                repo = git.Repo.clone_from(
-                    repository,
-                    str(repo_path),
-                    branch=branch,
-                    depth=1,
-                )
-            except git.exc.GitCommandError as exc:
-                raise DockerServiceError(
-                    f"Failed to clone repository: {exc}"
-                ) from exc
-
-            try:
-                repo.git.checkout(commit_sha)
-            except git.exc.GitCommandError as exc:
-                raise DockerServiceError(
-                    f"Failed to checkout commit {commit_sha}: {exc}"
-                ) from exc
-
-            client = self._get_client()
-            image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
-            try:
-                image, build_logs = client.images.build(
-                    path=str(repo_path),
-                    tag=image_tag,
-                    rm=True,
-                )
-                for chunk in build_logs:
-                    if "stream" in chunk:
-                        logger.debug("build: %s", chunk["stream"].strip())
-                return image_tag
-            except DockerException as exc:
-                raise DockerServiceError(
-                    f"Failed to build Docker image: {exc}"
-                ) from exc
+            clone_dir = Path(tmpdir) / "repo"
+            clone_dir = self._clone_repo_sync(repository, branch, commit_sha, clone_dir)
+            return self._build_image_at(clone_dir, commit_sha)
 
     async def build_image(
-        self, repository: str, branch: str, commit_sha: str
+        self,
+        repository: str,
+        branch: str,
+        commit_sha: str,
+        *,
+        repo_path: Path | None = None,
     ) -> str:
-        """Build a Docker image for a preview environment."""
+        """Build a Docker image for a preview environment.
+
+        When ``repo_path`` is given, an existing checkout is used and
+        no clone is performed.
+        """
         return await asyncio.get_running_loop().run_in_executor(
-            None, self._build_image_sync, repository, branch, commit_sha
+            None,
+            partial(
+                self._build_image_sync,
+                repository,
+                branch,
+                commit_sha,
+                repo_path,
+            ),
         )
 
     def _start_container_sync(
@@ -220,9 +637,10 @@ class DockerService:
         repo: str,
         branch: str,
         commit_sha: str,
-        container_id: str,
-        image_tag: str,
-        preview_url: str,
+        container_id: str | None = None,
+        image_tag: str | None = None,
+        preview_url: str | None = None,
+        stack: bool = False,
     ) -> PreviewEnvironment:
         """Save a new preview environment record to the database."""
         record = PreviewEnvironment(
@@ -233,6 +651,7 @@ class DockerService:
             container_id=container_id,
             image_tag=image_tag,
             url=preview_url,
+            stack=stack,
             status="running",
         )
         self._db.add(record)

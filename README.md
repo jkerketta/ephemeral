@@ -79,3 +79,36 @@ docker compose up -d          # build and run the full stack
 Copy `.env.example` to `.env` and fill in your GitHub App values (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`). Backend tests live in `backend/tests/`.
 
 > **Note:** This is a private project. See the repo for contribution details.
+
+## Features
+
+- Verified GitHub App webhook ingestion (`pull_request` opened / synchronize /
+  closed)
+- Per-PR Docker previews routed by Traefik (`pr-{n}-{repo}.<domain>`)
+- Preview URL posted as a PR comment; commit status kept up to date
+- Concurrency-safe: per-(repo, PR) asyncio locks guard the lifecycle
+- Compose apps supported — mark your web service with `ephemeral.web=true`
+
+## Compose apps supported
+
+If your repo has a compose file (detected in precedence order `compose.yaml` >
+`compose.yml` > `docker-compose.yml`), Ephemeral brings the whole stack up with
+`docker compose -p ephemeral-pr-{n}-{sanitized-repo} -f <file> up -d --build`
+and routes traffic to the service you mark with the `ephemeral.web=true`
+label:
+
+```yaml
+services:
+  web:
+    build: .
+    labels:
+      - "ephemeral.web=true"
+  db:
+    image: postgres:16-alpine
+```
+
+Teardown runs `docker compose -p ephemeral-pr-{n}-{sanitized-repo} down -v`,
+so volumes do not outlive the PR. A working example lives in
+[`testapp/`](./testapp) (Next.js + Prisma + Postgres), also mirrored at
+[`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app).
+Repos without a compose file keep using the single-Dockerfile flow unchanged.

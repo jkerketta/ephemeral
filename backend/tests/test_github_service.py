@@ -99,6 +99,30 @@ class TestJWTGeneration:
         with pytest.raises(GitHubServiceError, match="Private key not found"):
             service.generate_jwt()
 
+    def test_jwt_iat_has_clock_skew_allowance(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """GitHub recommends iat 60s in the past to absorb clock drift."""
+        import jwt as pyjwt
+
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        before = int(time.time())
+        service = GitHubService(settings)
+        token = service.generate_jwt()
+        after = int(time.time())
+
+        claims = pyjwt.decode(
+            token, options={"verify_signature": False}
+        )
+
+        # iat is 60 seconds behind the wall clock...
+        assert before - 60 <= claims["iat"] <= after - 60
+        # ...and exp stays exactly 10 minutes after iat (GitHub's max).
+        assert claims["exp"] - claims["iat"] == 600
+
 
 class TestWebhookVerification:
     """Tests for webhook signature verification."""

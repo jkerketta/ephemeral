@@ -95,13 +95,16 @@ class GitHubService:
 
         private_key = self._load_private_key()
         now_int = int(now)
+        # GitHub recommends setting iat 60 seconds in the past so modest
+        # host clock drift does not make the JWT "issued in the future".
+        issued_at = now_int - 60
         payload = {
-            "iat": now_int,
-            "exp": now_int + 600,  # 10 minutes
+            "iat": issued_at,
+            "exp": issued_at + 600,  # 10 minutes (GitHub's maximum)
             "iss": self._settings.github_app_id,
         }
         self._jwt_token = jwt.encode(payload, private_key, algorithm="RS256")
-        self._jwt_expires_at = now_int + 540  # refresh 1 min early
+        self._jwt_expires_at = issued_at + 540  # refresh 1 min early
         return self._jwt_token
 
     async def get_installation_token(self, installation_id: int) -> str:

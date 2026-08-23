@@ -16,7 +16,7 @@ class TestSettings:
             database_url="sqlite+aiosqlite:///test.db",
             github_app_id="123",
         )
-        assert settings.app_version == "0.1.0"
+        assert settings.app_version == "1.0.0"
         assert settings.app_host == "0.0.0.0"
         assert settings.app_port == 8000
         assert settings.github_api_base_url == "https://api.github.com"

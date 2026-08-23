@@ -112,6 +112,22 @@ class TestComposeUp:
             with pytest.raises(DockerServiceError, match="timed out"):
                 service.compose_up("ephemeral-pr-7", tmp_path)
 
+    def test_raises_when_ps_fails(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        service = DockerService(settings=settings)
+        up_ok = MagicMock(returncode=0, stdout=b"", stderr=b"")
+        ps_error = subprocess.CalledProcessError(
+            returncode=1, cmd=["docker", "compose", "ps"], stderr=b"no project"
+        )
+
+        with patch(
+            "app.services.docker.subprocess.run",
+            side_effect=[up_ok, ps_error],
+        ):
+            with pytest.raises(DockerServiceError, match="compose ps failed"):
+                service.compose_up("ephemeral-pr-7", tmp_path)
+
 
 class TestComposeDown:
     """Tests for compose_down."""

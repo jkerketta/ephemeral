@@ -125,13 +125,23 @@ class DockerService:
             ) from exc
 
         ps_cmd = ["docker", "compose", "-p", project, "ps", "-q"]
-        result = subprocess.run(
-            ps_cmd,
-            cwd=repo_path,
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
+        try:
+            result = subprocess.run(
+                ps_cmd,
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker compose ps for project '{project}' timed out"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            raise DockerServiceError(
+                f"compose ps failed for project '{project}': {stderr.strip()}"
+            ) from exc
         container_ids = [
             line.strip()
             for line in result.stdout.decode().splitlines()

@@ -29,6 +29,24 @@ logger = logging.getLogger(__name__)
 NETWORK_NAME = "ephemeral"
 COMPOSE_FILE = "docker-compose.yml"
 COMPOSE_TIMEOUT = 600
+WEB_LABEL_KEY = "ephemeral.web"
+WEB_LABEL_VALUE = "true"
+
+
+def traefik_labels(pr_number: int, domain: str, port: int) -> dict[str, str]:
+    """Build the per-PR Traefik label set for a preview environment."""
+    return {
+        "ephemeral.preview": "true",
+        "ephemeral.pr": str(pr_number),
+        "traefik.enable": "true",
+        f"traefik.http.routers.preview-{pr_number}.rule": (
+            f"Host(`pr-{pr_number}.{domain}`)"
+        ),
+        f"traefik.http.routers.preview-{pr_number}.entrypoints": "web",
+        f"traefik.http.services.preview-{pr_number}.loadbalancer.server.port": (
+            str(port)
+        ),
+    }
 
 
 class DockerServiceError(Exception):
@@ -143,6 +161,86 @@ class DockerService:
             raise DockerServiceError(
                 f"compose down failed for project '{project}': {stderr.strip()}"
             ) from exc
+
+    def attach_traefik(
+        self, container_ids: list[str], pr_number: int
+    ) -> str:
+        """Attach a Compose stack's web service to Traefik. Runs in thread pool.
+
+        Docker labels cannot be added after container creation, so the
+        web-labeled container is inspected, removed, and recreated with the
+        identical config plus the per-PR Traefik label set.
+
+        Returns the preview URL for the PR.
+        """
+        client = self._get_client()
+
+        web_container = None
+        stack_labels: dict[str, str] = {}
+        original_name: str | None = None
+        for cid in container_ids:
+            try:
+                container = client.containers.get(cid)
+            except NotFound:
+                logger.warning("Stack container %s not found, skipping", cid[:12])
+                continue
+            labels = dict(container.labels or {})
+            if labels.get(WEB_LABEL_KEY) == WEB_LABEL_VALUE:
+                web_container = container
+                stack_labels = labels
+                original_name = (container.attrs.get("Name") or "").lstrip("/")
+
+        if web_container is None:
+            raise DockerServiceError(
+                f"No container with label '{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' "
+                f"found in stack for pr={pr_number}"
+            )
+
+        config = (web_container.attrs or {}).get("Config", {})
+        image = (
+            web_container.image.tags[0]
+            if getattr(web_container.image, "tags", None)
+            else config.get("Image")
+        )
+        env = list(config.get("Env") or [])
+
+        labels = {
+            **stack_labels,
+            **traefik_labels(
+                pr_number,
+                self._settings.traefik_domain,
+                self._settings.default_port,
+            ),
+        }
+
+        try:
+            web_container.stop(timeout=10)
+            web_container.remove(force=True)
+            new_container = client.containers.run(
+                image,
+                name=original_name,
+                labels=labels,
+                detach=True,
+                network=NETWORK_NAME,
+                environment=env,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                read_only=True,
+                user="1000:1000",
+                pids_limit=100,
+                tmpfs={"/tmp": "size=64m"},
+            )
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to attach Traefik to stack for pr={pr_number}: {exc}"
+            ) from exc
+
+        logger.info(
+            "Attached Traefik to stack web container %s (pr=%d)",
+            new_container.id[:12],
+            pr_number,
+        )
+        return f"https://pr-{pr_number}.{self._settings.traefik_domain}"
 
     def _build_image_sync(self, repository: str, branch: str, commit_sha: str) -> str:
         """Clone a repo and build a Docker image. Runs in thread pool."""

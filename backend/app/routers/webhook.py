@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import time
+from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -31,6 +33,53 @@ _github_service: GitHubService | None = None
 # Background tasks for in-flight PR event processing. Holding strong
 # references keeps them from being garbage-collected mid-build.
 _background_tasks: set[asyncio.Task[None]] = set()
+
+# Replay protection: recently seen X-GitHub-Delivery IDs per repo.
+# Bounded LRU (oldest evicted past the cap) with a 24h freshness window.
+_DELIVERY_CAP = 1000
+_DELIVERY_TTL_SECONDS = 24 * 3600
+_seen_deliveries: "OrderedDict[tuple[str | None, str], float]" = OrderedDict()
+_delivery_guard = asyncio.Lock()
+
+
+def reset_delivery_cache() -> None:
+    """Clear replay-protection state (used by tests)."""
+    _seen_deliveries.clear()
+
+
+async def register_delivery(repo: str | None, delivery_id: str) -> bool:
+    """Record a delivery ID; return False when it was already seen.
+
+    Entries older than ``_DELIVERY_TTL_SECONDS`` are pruned and the map
+    is capped at ``_DELIVERY_CAP`` entries (LRU eviction). A missing
+    header is always accepted by the caller — GitHub always sends it.
+    """
+    if not delivery_id:
+        return True
+
+    now = time.time()
+    key = (repo, delivery_id)
+    async with _delivery_guard:
+        # Prune expired entries first so TTL beats LRU recency.
+        for cached_key, seen_at in list(_seen_deliveries.items()):
+            if now - seen_at > _DELIVERY_TTL_SECONDS:
+                del _seen_deliveries[cached_key]
+            else:
+                break  # OrderedDict is insertion-ordered by first sight
+
+        if key in _seen_deliveries:
+            logger.warning(
+                "Duplicate webhook delivery '%s' for repo=%s rejected "
+                "(possible replay)",
+                delivery_id,
+                repo,
+            )
+            return False
+
+        _seen_deliveries[key] = now
+        while len(_seen_deliveries) > _DELIVERY_CAP:
+            _seen_deliveries.popitem(last=False)
+    return True
 
 
 def _on_background_done(
@@ -185,6 +234,7 @@ async def receive_webhook(
     request: Request,
     x_github_event: str | None = Header(default=None),
     x_hub_signature_256: str | None = Header(default=None),
+    x_github_delivery: str | None = Header(default=None),
 ) -> JSONResponse:
     """Accept and validate GitHub webhook payloads.
 
@@ -214,6 +264,22 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     event = parse_webhook_event(event_type, payload)
+
+    # Replay protection: reject delivery IDs already processed for this
+    # repo. A missing header is accepted (GitHub always sends it).
+    if x_github_delivery:
+        if not await register_delivery(
+            event.repository_full_name, x_github_delivery
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Duplicate delivery rejected",
+            )
+    else:
+        logger.warning(
+            "Missing X-GitHub-Delivery header; accepting without "
+            "replay protection"
+        )
 
     if event_type == "pull_request":
         _spawn_pr_processing(event)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -40,6 +41,35 @@ _DELIVERY_CAP = 1000
 _DELIVERY_TTL_SECONDS = 24 * 3600
 _seen_deliveries: "OrderedDict[tuple[str | None, str], float]" = OrderedDict()
 _delivery_guard = asyncio.Lock()
+
+# Unauthenticated memory-DoS guard: reject bodies over 1 MB before they
+# are buffered (GitHub payloads are far smaller).
+MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
+
+
+async def _read_body_capped(request: Request) -> bytes | None:
+    """Read the request body enforcing ``MAX_WEBHOOK_BODY_BYTES``.
+
+    Returns ``None`` when the body is too large, rejecting it before it
+    is fully buffered: an oversized Content-Length short-circuits the
+    read entirely and streamed bodies abort mid-stream past the cap.
+    """
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_WEBHOOK_BODY_BYTES:
+                return None
+        except ValueError:
+            logger.warning("Malformed Content-Length %r", content_length)
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_WEBHOOK_BODY_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def reset_delivery_cache() -> None:
@@ -249,7 +279,12 @@ async def receive_webhook(
             "key must be set (see server logs)",
         )
 
-    raw_body = await request.body()
+    raw_body = await _read_body_capped(request)
+    if raw_body is None:
+        raise HTTPException(
+            status_code=413,
+            detail="Payload too large",
+        )
 
     service = get_github_service()
     try:
@@ -259,7 +294,9 @@ async def receive_webhook(
 
     event_type = x_github_event or "unknown"
     try:
-        payload: dict[str, Any] = await request.json()
+        # Parse the exact bytes that were HMAC-verified above (the body
+        # was size-capped before buffering, so it is safe to hold).
+        payload: dict[str, Any] = json.loads(raw_body)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 

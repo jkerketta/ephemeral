@@ -1,14 +1,18 @@
 """Ephemeral - PR sandbox orchestrator."""
 
+import logging
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
 from app.config import get_settings
-from app.database import init_db
+from app.database import engine, init_db
 from app.readiness import is_configured
 from app.routers import health, webhook
+from app.services.docker import DockerService, shutdown_docker_executor
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -21,7 +25,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     await init_db()
     is_configured()
+
+    # Best-effort disk hygiene: prune stale ephemeral preview images so
+    # per-SHA builds do not accrete forever. Daemon absence is fine here.
+    try:
+        removed = await DockerService().sweep_stale_images()
+        if removed:
+            logger.info(
+                "Startup sweep removed %d stale preview image(s)", len(removed)
+            )
+    except Exception:  # noqa: BLE001 - never block boot on housekeeping
+        logger.warning("Stale image sweep failed at startup", exc_info=True)
+
     yield
+
+    await engine.dispose()
+    shutdown_docker_executor()
 
 
 settings = get_settings()

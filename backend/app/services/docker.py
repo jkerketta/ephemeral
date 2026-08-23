@@ -12,6 +12,8 @@ import logging
 import re
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,32 @@ from app.models import PreviewEnvironment
 logger = logging.getLogger(__name__)
 
 NETWORK_NAME = "ephemeral"
+
+# Dedicated bounded pool for docker/git blocking work. Using the loop's
+# default executor (up to 32 threads) let a webhook flood of slow clones/
+# builds starve ALL async offloading; two workers keep the pipeline
+# serialized per host without starving the event loop.
+_DOCKER_EXECUTOR = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="ephemeral-docker"
+)
+
+
+def get_docker_executor() -> ThreadPoolExecutor:
+    """Return the dedicated executor for docker/git blocking work."""
+    return _DOCKER_EXECUTOR
+
+
+def shutdown_docker_executor() -> None:
+    """Release the dedicated executor's threads (process shutdown).
+
+    A fresh pool takes its place so any straggling caller after a
+    lifespan restart never submits into a shut-down pool.
+    """
+    global _DOCKER_EXECUTOR  # noqa: PLW0603
+    _DOCKER_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    _DOCKER_EXECUTOR = ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="ephemeral-docker"
+    )
 # Canonical compose file names in precedence order.
 COMPOSE_FILES: tuple[str, ...] = (
     "compose.yaml",
@@ -161,7 +189,7 @@ class DockerService:
                 client.networks.create(NETWORK_NAME, driver="bridge")
                 logger.info("Created network '%s'", NETWORK_NAME)
 
-        await asyncio.get_running_loop().run_in_executor(None, _create)
+        await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _create)
 
     # --- Docker Compose stack support (Phase 4) ---
 
@@ -465,7 +493,7 @@ class DockerService:
     ) -> Path:
         """Clone the PR branch at a commit into dest, returning the path."""
         return await asyncio.get_running_loop().run_in_executor(
-            None,
+            get_docker_executor(),
             self._clone_repo_sync,
             repository,
             branch,
@@ -525,7 +553,7 @@ class DockerService:
         no clone is performed.
         """
         return await asyncio.get_running_loop().run_in_executor(
-            None,
+            get_docker_executor(),
             partial(
                 self._build_image_sync,
                 repository,
@@ -581,7 +609,7 @@ class DockerService:
     ) -> str:
         """Start a preview container with Traefik labels."""
         return await asyncio.get_running_loop().run_in_executor(
-            None,
+            get_docker_executor(),
             self._start_container_sync,
             image,
             container_name,
@@ -607,8 +635,61 @@ class DockerService:
     async def stop_container(self, container_id: str) -> None:
         """Stop and remove a preview container."""
         await asyncio.get_running_loop().run_in_executor(
-            None, self._stop_container_sync, container_id
+            get_docker_executor(), self._stop_container_sync, container_id
         )
+
+    async def sweep_stale_images(self, max_age_days: int = 7) -> list[str]:
+        """Delete ``ephemeral``-prefixed images older than the cutoff.
+
+        Every synchronize mints a new SHA-tagged image and teardown never
+        removed them, so disk usage grows monotonically. Best-effort at
+        startup: individual failures are logged and skipped, daemon
+        absence yields an empty result.
+        """
+
+        def _sweep() -> list[str]:
+            client = self._get_client()
+            cutoff = time.time() - max_age_days * 24 * 3600
+            removed: list[str] = []
+            for image in client.images.list():
+                tags = [
+                    tag
+                    for tag in (image.tags or [])
+                    if tag.rsplit("/", 1)[-1].split(":", 1)[0].startswith(
+                        "ephemeral"
+                    )
+                ]
+                if not tags:
+                    continue  # unrelated image (or dangling, unattributable)
+                created = float((image.attrs or {}).get("Created", 0))
+                if created > cutoff:
+                    continue
+                for tag in tags:
+                    try:
+                        client.images.remove(tag, force=True)
+                        removed.append(tag)
+                        logger.info(
+                            "Swept stale preview image %s (age %.1f days)",
+                            tag,
+                            (time.time() - created) / 86400,
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort per image
+                        logger.warning(
+                            "Failed to remove stale image %s",
+                            tag,
+                            exc_info=True,
+                        )
+            return removed
+
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                get_docker_executor(), _sweep
+            )
+        except DockerServiceError as exc:
+            logger.warning(
+                "Stale image sweep skipped: %s", exc, exc_info=True
+            )
+            return []
 
     async def list_preview_containers(self) -> list[dict[str, Any]]:
         """List all active preview containers."""
@@ -627,7 +708,7 @@ class DockerService:
                 for c in containers
             ]
 
-        return await asyncio.get_running_loop().run_in_executor(None, _list)
+        return await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _list)
 
     # --- DB state tracking methods ---
 

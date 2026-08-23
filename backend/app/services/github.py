@@ -397,6 +397,7 @@ class GitHubService:
         from app.services.docker import (
             DockerService,
             DockerServiceError,
+            get_docker_executor,
             preview_hostname,
             traefik_labels,
         )
@@ -443,7 +444,7 @@ class GitHubService:
                         repo_url, branch, commit_sha, Path(tmpdir) / "repo"
                     )
                     compose_file = await loop.run_in_executor(
-                        None, docker_service.get_compose_file, clone_dir
+                        get_docker_executor(), docker_service.get_compose_file, clone_dir
                     )
                     is_stack = compose_file is not None
 
@@ -455,7 +456,7 @@ class GitHubService:
                         await docker_service._ensure_network()
 
                         container_ids: list[str] = await loop.run_in_executor(
-                            None, docker_service.compose_up, project, clone_dir, compose_file
+                            get_docker_executor(), docker_service.compose_up, project, clone_dir, compose_file
                         )
                         logger.info(
                             "Compose stack up for pr=%d (%d containers)",
@@ -463,7 +464,7 @@ class GitHubService:
                             len(container_ids),
                         )
                         preview_url = await loop.run_in_executor(
-                            None,
+                            get_docker_executor(),
                             docker_service.attach_traefik,
                             container_ids,
                             pr_number,
@@ -548,7 +549,7 @@ class GitHubService:
                 if is_stack and project is not None:
                     try:
                         await loop.run_in_executor(
-                            None,
+                            get_docker_executor(),
                             docker_service.compose_down,
                             project,
                         )
@@ -589,7 +590,7 @@ class GitHubService:
                 if is_stack and project is not None:
                     try:
                         await loop.run_in_executor(
-                            None,
+                            get_docker_executor(),
                             docker_service.compose_down,
                             project,
                         )
@@ -616,7 +617,7 @@ class GitHubService:
 
         Stops and removes the Docker container, then removes the DB record.
         """
-        from app.services.docker import DockerServiceError
+        from app.services.docker import DockerServiceError, get_docker_executor
 
         if docker_service is None:
             docker_service = DockerService(db_session=None)
@@ -641,7 +642,7 @@ class GitHubService:
                     # project from the metadata on its container labels.
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
-                        None,
+                        get_docker_executor(),
                         docker_service.compose_down,
                         _stack_project(full_repo, pr_number),
                     )

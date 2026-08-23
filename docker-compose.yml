@@ -20,13 +20,27 @@ services:
     restart: unless-stopped
     environment:
       - DATABASE_URL=postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral
+      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
+      - GITHUB_APP_CLIENT_ID=${GITHUB_APP_CLIENT_ID:-}
+      # The container always reads the key from this fixed internal path;
+      # the host-side source path comes from .env via the volume below.
+      - GITHUB_APP_PRIVATE_KEY_PATH=/app/secrets/github-app.pem
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - GITHUB_API_BASE_URL=${GITHUB_API_BASE_URL:-https://api.github.com}
+      - TRAEFIK_DOMAIN=${TRAEFIK_DOMAIN:-ephemeral.local}
+      - DEFAULT_PORT=${DEFAULT_PORT:-3000}
+    volumes:
+      # Host private key (path set in .env) mounted read-only into the
+      # container. /dev/null fallback keeps the stack startable before the
+      # key is configured; webhook processing then fails fast until set.
+      - "${GITHUB_APP_PRIVATE_KEY_PATH:-/dev/null}:/app/secrets/github-app.pem:ro"
     depends_on:
       - db
     networks:
       - ephemeral
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.ephemeral.rule=Host(`ephemeral.local`)"
+      - "traefik.http.routers.ephemeral.rule=Host(`${TRAEFIK_DOMAIN:-ephemeral.local}`)"
       - "traefik.http.routers.ephemeral.entrypoints=web"
       - "traefik.http.services.ephemeral.loadbalancer.server.port=8000"
 

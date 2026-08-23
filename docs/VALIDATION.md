@@ -157,4 +157,9 @@ docker compose -f testapp/docker-compose.yml config -q   # §1.7
    installer stores a *host* path in `.env`, but nothing mounted it, so JWT
    signing would fail at request time. Fixed by bind-mounting the configured
    host key read-only to the container-internal path
-   `/app/secrets/github-app.pem`.
+   `/app/secrets/github-app.pem` (with a `/dev/null` fallback so the stack
+   still starts before the key is configured).
+3. **Traefik's backend router ignored `TRAEFIK_DOMAIN`.** The static label
+   hardcoded `Host(ephemeral.local)` while `ephemeral start` health-checks
+   with the configured domain, breaking custom domains. Fixed by
+   interpolating `${TRAEFIK_DOMAIN:-ephemeral.local}` into the router rule.

@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
-    app_version: str = "0.1.0"
+    app_version: str = "1.0.0"
     app_host: str = "0.0.0.0"
     app_port: int = 8000
 

@@ -22,7 +22,7 @@ link_into() {
   ln -sfn "${SOURCE}" "${target_dir}/${CLI_NAME}"
 }
 
-if [[ -w /usr/local/bin ]] || link_into /usr/local/bin 2>/dev/null; then
+if [[ -w /usr/local/bin ]] && link_into /usr/local/bin; then
   echo "Installed '${CLI_NAME}' to /usr/local/bin"
 else
   BIN_DIR="${HOME}/.local/bin"

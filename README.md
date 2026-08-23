@@ -1,1 +1,81 @@
 # Ephemeral
+
+**Self-hosted PR preview orchestrator.** Every pull request gets a live, disposable environment — automatically.
+
+Ephemeral listens for GitHub pull-request webhooks, builds the branch into a Docker image, runs it as an isolated container behind [Traefik](https://traefik.io/), and posts the preview URL back to the PR. When the PR is merged or closed, the environment is torn down automatically. Everything runs on your own hardware — no cloud vendor, no per-preview billing.
+
+## Quick start
+
+One-line install (macOS and Linux, requires Docker):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash
+```
+
+Then:
+
+```bash
+ephemeral start
+```
+
+The installer clones this repo to `~/.ephemeral`, checks Docker + Compose v2, writes your GitHub App settings to `.env` (prompts read from the terminal, secrets never echoed), and puts the `ephemeral` CLI on your `PATH`. Re-running it is safe — it updates an existing install in place.
+
+For scripted environments use `--ci`, which configures only from environment variables (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`) and skips all prompts.
+
+After starting the stack, expose your webhook endpoint through a tunnel so GitHub can reach it:
+
+```bash
+ngrok http 80
+# or
+cloudflared tunnel --url http://localhost:80
+```
+
+Point your GitHub App's webhook URL at `https://<your-tunnel-hostname>/webhook`.
+
+## CLI
+
+| Command | Description |
+| --- | --- |
+| `ephemeral start` | Start the stack (Traefik, backend, Postgres) and wait until `/health` returns 200 |
+| `ephemeral stop` | Stop the stack; data volumes are preserved |
+| `ephemeral status` | Container states, backend health, and active preview-environment count |
+| `ephemeral logs [service]` | Follow compose logs (`traefik`, `ephemeral`, or `db`) |
+
+## How it works
+
+```
+PR opened/synced ──▶ GitHub App webhook ──▶ Ephemeral backend
+                                                │
+                        builds branch image ◀───┘
+                                │
+                     container + Traefik route (unique URL)
+                                │
+                      preview link commented on PR
+                                │
+                  PR merged/closed ──▶ auto teardown
+```
+
+Preview containers are labeled `ephemeral.preview=true`, which is what `ephemeral status` counts.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `backend/` | FastAPI service: webhook handling, Docker orchestration, GitHub API client |
+| `installer/` | One-line install script and the `ephemeral` CLI |
+| `frontend/` | Static landing page (plain HTML/CSS/JS, no build step) |
+| `traefik/` | Traefik v3 static configuration |
+| `docker-compose.yml` | Ephemeral's own stack: `traefik` + `ephemeral` + `db` |
+
+## Development
+
+```bash
+git clone https://github.com/jkerketta/ephemeral.git
+cd ephemeral
+docker compose up -d          # build and run the full stack
+./installer/setup-cli.sh      # put the CLI on PATH
+```
+
+Copy `.env.example` to `.env` and fill in your GitHub App values (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`). Backend tests live in `backend/tests/`.
+
+> **Note:** This is a private project. See the repo for contribution details.

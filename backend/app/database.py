@@ -1,11 +1,13 @@
 """Async SQLAlchemy database engine and session factory."""
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -37,17 +39,41 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-async def init_db(target_engine: AsyncEngine | None = None) -> None:
+async def init_db(
+    target_engine: AsyncEngine | None = None,
+    *,
+    connect_retries: int = 1,
+    retry_delay: float = 2.0,
+) -> None:
     """Create all tables on startup and apply minimal upgrade guards.
 
     ``Base.metadata.create_all`` never ALTERs existing tables, so columns
     added in later releases are backfilled here for databases created by
     older versions (upgrades would otherwise crash on first write).
+
+    A cold-start race with the database container (connection refused)
+    is retried ``connect_retries`` times before giving up, so a slow
+    Postgres does not crash-loop the backend on first boot.
     """
     target = target_engine or engine
-    async with target.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(_ensure_late_columns)
+    attempts = connect_retries + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            async with target.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                await conn.run_sync(_ensure_late_columns)
+            return
+        except OperationalError as exc:
+            if attempt >= attempts:
+                raise
+            logger.warning(
+                "Database not ready (attempt %d/%d): %s — retrying in %.1fs",
+                attempt,
+                attempts,
+                exc.orig if exc.orig is not None else exc,
+                retry_delay,
+            )
+            await asyncio.sleep(retry_delay)
 
 
 # Columns added to preview_environments after the initial Phase-1 schema,

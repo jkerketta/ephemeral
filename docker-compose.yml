@@ -35,7 +35,8 @@ services:
       # key is configured; webhook processing then fails fast until set.
       - "${GITHUB_APP_PRIVATE_KEY_PATH:-/dev/null}:/app/secrets/github-app.pem:ro"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     networks:
       - ephemeral
     labels:
@@ -52,6 +53,12 @@ services:
       POSTGRES_USER: ephemeral
       POSTGRES_PASSWORD: ephemeral
       POSTGRES_DB: ephemeral
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ephemeral -d ephemeral"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:

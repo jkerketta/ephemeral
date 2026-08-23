@@ -17,6 +17,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.database import async_session
+from app.readiness import is_configured
 from app.schemas import WebhookEvent, WebhookResponse
 from app.services.docker import DockerService
 from app.services.github import GitHubService, WebhookVerificationError
@@ -190,6 +191,14 @@ async def receive_webhook(
     Verifies HMAC-SHA256 signature, parses the event, and routes
     to the appropriate handler.
     """
+    if not is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook processing not configured: "
+            "GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET and the app private "
+            "key must be set (see server logs)",
+        )
+
     raw_body = await request.body()
 
     service = get_github_service()

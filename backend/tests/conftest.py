@@ -2,26 +2,53 @@
 
 from __future__ import annotations
 
-import os
 from typing import Generator
 from unittest.mock import MagicMock
 
 import pytest
 
 
+def _generate_pem() -> str:
+    """Generate a valid RSA private key in PEM form."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=2048
+    )
+    return private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.fixture(scope="session")
+def _session_pem_path(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """One valid PEM key shared by the whole test session."""
+    key_file = tmp_path_factory.mktemp("keys") / "session-key.pem"
+    key_file.write_text(_generate_pem())
+    return str(key_file)
+
+
 @pytest.fixture(autouse=True)
-def _set_test_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+def _set_test_env(
+    monkeypatch: pytest.MonkeyPatch, _session_pem_path: str
+) -> Generator[None, None, None]:
     """Set required environment variables for tests."""
+    from app import readiness
     from app.config import get_settings
 
     get_settings.cache_clear()
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_CLIENT_ID", "Iv1.test123")
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-hmac")
-    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "/tmp/test-key.pem")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", _session_pem_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///test.db")
+    readiness.reset_validation()
     get_settings.cache_clear()
     yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture

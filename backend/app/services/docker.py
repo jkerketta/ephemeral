@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -206,10 +207,19 @@ _HOST_ROOT = "/"
 
 
 def _normalized(path: str | None) -> str:
-    stripped = (path or "").strip().rstrip("/")
-    # "/" strips down to "" — keep it distinguishable from the empty
-    # string so the host-root check still matches.
-    return stripped or ((path or "").strip() and "/" or "")
+    """Canonical form used for deny-pattern matching only.
+
+    Collapses ``.``, ``..``, and duplicate slashes so non-canonical
+    spellings of the docker socket or host root cannot slip past the
+    comparisons; callers keep the raw entry in error messages.
+    """
+    stripped = (path or "").strip()
+    if not stripped:
+        return ""
+    normalized = posixpath.normpath(stripped)
+    # "/" stays distinguishable from the empty string so the
+    # host-root check still matches.
+    return normalized or "/"
 
 
 def _short_mount_parts(entry: str) -> tuple[str, str] | None:
@@ -277,7 +287,9 @@ def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
                 continue
             if _normalized(source) == _SOCK or _normalized(target) == _SOCK:
                 violations.append(f"{where}: mounts {entry}")
-            elif _normalized(source) == _HOST_ROOT:
+            elif _normalized(source) == _HOST_ROOT or _normalized(
+                source
+            ).startswith("/.."):
                 violations.append(
                     f"{where}: bind-mounts the host root ({entry})"
                 )

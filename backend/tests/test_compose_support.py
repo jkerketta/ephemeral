@@ -360,6 +360,99 @@ services:
 """,
             )
 
+    def test_rejects_socket_mount_dot_segment(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run/./docker.sock:/tmp/d.sock"]
+""",
+            )
+
+    def test_rejects_socket_mount_double_slash(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run//docker.sock:/tmp/d.sock"]
+""",
+            )
+
+    def test_rejects_socket_mount_parent_traversal(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run/sub/../docker.sock:/tmp/d.sock"]
+""",
+            )
+
+    def test_rejects_socket_mount_long_form_dot_segment(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes:
+      - type: bind
+        source: /var/run/./docker.sock
+        target: /tmp/d.sock
+""",
+            )
+
+    def test_rejects_root_bind_dot_slash(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host root"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    volumes: ["/./:/hostroot"]
+""",
+            )
+
+    def test_rejects_root_bind_traversal_escape(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host root"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    volumes: ["/tmp/..:/escape"]
+""",
+            )
+
     def test_trusted_repo_bypasses_filter(
         self, settings: Settings, tmp_path: Path
     ) -> None:

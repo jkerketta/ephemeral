@@ -99,6 +99,30 @@ class TestJWTGeneration:
         with pytest.raises(GitHubServiceError, match="Private key not found"):
             service.generate_jwt()
 
+    def test_jwt_iat_has_clock_skew_allowance(
+        self, settings: Settings, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """GitHub recommends iat 60s in the past to absorb clock drift."""
+        import jwt as pyjwt
+
+        key_path = tmp_path / "real-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        settings.github_app_private_key_path = str(key_path)
+
+        before = int(time.time())
+        service = GitHubService(settings)
+        token = service.generate_jwt()
+        after = int(time.time())
+
+        claims = pyjwt.decode(
+            token, options={"verify_signature": False}
+        )
+
+        # iat is 60 seconds behind the wall clock...
+        assert before - 60 <= claims["iat"] <= after - 60
+        # ...and exp stays exactly 10 minutes after iat (GitHub's max).
+        assert claims["exp"] - claims["iat"] == 600
+
 
 class TestWebhookVerification:
     """Tests for webhook signature verification."""
@@ -137,6 +161,37 @@ class TestWebhookVerification:
 
         with pytest.raises(WebhookVerificationError, match="Invalid signature format"):
             service.validate_webhook_signature(b"payload", "not-a-signature")
+
+    def test_non_ascii_signature_raises_verification_error(
+        self, settings: Settings
+    ) -> None:
+        """A latin-1 decoded non-ASCII header must 401 cleanly, never
+        raise TypeError from hmac.compare_digest (which became a 500)."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+        bad_sig = "sha256=" + "\xe9\xab" * 32
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(payload, bad_sig)
+
+    def test_uppercase_hex_signature_rejected(
+        self, settings: Settings
+    ) -> None:
+        """Uppercase hex is well-formed but can never match our lowercase
+        digest; reject it without hitting compare_digest."""
+        service = GitHubService(settings)
+        payload = b'{"action": "opened"}'
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(
+                payload, "sha256=" + ("A" * 64)
+            )
+
+    def test_wrong_length_hex_rejected(self, settings: Settings) -> None:
+        service = GitHubService(settings)
+
+        with pytest.raises(WebhookVerificationError, match="Invalid signature"):
+            service.validate_webhook_signature(b"payload", "sha256=" + "0" * 63)
 
 
 class TestInstallationToken:

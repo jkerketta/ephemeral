@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from app.routers.webhook import handle_pull_request, parse_webhook_event, router
 from app.schemas import WebhookEvent
@@ -20,6 +22,28 @@ def client() -> TestClient:
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)
+
+
+@pytest.fixture
+def async_client_factory():
+    """Return an async client factory bound to a fresh app with the router."""
+    def _factory() -> AsyncClient:
+        app = FastAPI()
+        app.include_router(router)
+        return AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        )
+    return _factory
+
+
+async def _drain_background_tasks() -> None:
+    """Wait for spawned background processing tasks to finish."""
+    from app.routers.webhook import _background_tasks
+
+    pending = [t for t in list(_background_tasks) if not t.done()]
+    if pending:
+        await asyncio.gather(*pending)
+    _background_tasks.clear()
 
 
 @pytest.fixture
@@ -83,32 +107,36 @@ class TestParseWebhookEvent:
 class TestWebhookEndpoint:
     """Tests for the /webhook endpoint."""
 
-    def test_valid_webhook_returns_200(
-        self, client: TestClient, webhook_secret: bytes
+    @pytest.mark.asyncio
+    async def test_valid_webhook_returns_202(
+        self, async_client_factory, webhook_secret: bytes
     ) -> None:
-        """A valid signed webhook should return 200."""
+        """A valid signed PR webhook should return 202 immediately."""
         payload = b'{"action": "opened", "pull_request": {"number": 1, "head": {"ref": "main", "sha": "abc"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
         mock_result = {"status": "created", "message": "Preview created"}
         with patch(
             "app.routers.webhook.handle_pull_request",
+            new_callable=AsyncMock,
             return_value=mock_result,
         ) as mock_handler:
-            response = client.post(
-                "/webhook",
-                content=payload,
-                headers={
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": f"sha256={sig}",
-                    "Content-Type": "application/json",
-                },
-            )
+            async with async_client_factory() as client:
+                response = await client.post(
+                    "/webhook",
+                    content=payload,
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-Hub-Signature-256": f"sha256={sig}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
-        assert response.status_code == 200
+        assert response.status_code == 202
         data = response.json()
-        assert data["status"] == "created"
+        assert data["status"] == "accepted"
         assert data["event_type"] == "pull_request"
 
     def test_invalid_signature_returns_401(
@@ -146,57 +174,84 @@ class TestWebhookEndpoint:
 
         assert response.status_code == 401
 
-    def test_pr_synchronize_event(
-        self, client: TestClient, webhook_secret: bytes
+    def test_non_ascii_signature_returns_401_not_500(
+        self, client: TestClient
     ) -> None:
-        """Should handle pull_request synchronize events."""
+        """Non-ASCII signature headers must be a clean 401, never a
+        TypeError leaking out as a 500."""
+        payload = b'{"action": "opened"}'
+
+        response = client.post(
+            "/webhook",
+            content=payload,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": (
+                    "sha256=" + "\xe9\xab" * 32
+                ).encode("latin-1"),
+                "Content-Type": "application/json",
+            },
+        )
+
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_pr_synchronize_event(
+        self, async_client_factory, webhook_secret: bytes
+    ) -> None:
+        """Should accept and background-process synchronize events."""
         payload = b'{"action": "synchronize", "pull_request": {"number": 5, "head": {"ref": "feat", "sha": "def"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
         mock_result = {"status": "created", "message": "Preview recreated"}
         with patch(
             "app.routers.webhook.handle_pull_request",
+            new_callable=AsyncMock,
             return_value=mock_result,
         ) as mock_handler:
-            response = client.post(
-                "/webhook",
-                content=payload,
-                headers={
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": f"sha256={sig}",
-                    "Content-Type": "application/json",
-                },
-            )
+            async with async_client_factory() as client:
+                response = await client.post(
+                    "/webhook",
+                    content=payload,
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-Hub-Signature-256": f"sha256={sig}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
-        assert response.status_code == 200
-        assert response.json()["status"] == "created"
+        assert response.status_code == 202
 
-    def test_pr_closed_event(
-        self, client: TestClient, webhook_secret: bytes
+    @pytest.mark.asyncio
+    async def test_pr_closed_event(
+        self, async_client_factory, webhook_secret: bytes
     ) -> None:
-        """Should handle pull_request closed events."""
+        """Should accept and background-process closed events."""
         payload = b'{"action": "closed", "pull_request": {"number": 3, "head": {"ref": "fix", "sha": "ghi"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
         mock_result = {"status": "torn_down", "message": "Preview removed"}
         with patch(
             "app.routers.webhook.handle_pull_request",
+            new_callable=AsyncMock,
             return_value=mock_result,
         ) as mock_handler:
-            response = client.post(
-                "/webhook",
-                content=payload,
-                headers={
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": f"sha256={sig}",
-                    "Content-Type": "application/json",
-                },
-            )
+            async with async_client_factory() as client:
+                response = await client.post(
+                    "/webhook",
+                    content=payload,
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-Hub-Signature-256": f"sha256={sig}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
-        assert response.status_code == 200
-        assert response.json()["status"] == "torn_down"
+        assert response.status_code == 202
 
     def test_installation_created_event(
         self, client: TestClient, webhook_secret: bytes

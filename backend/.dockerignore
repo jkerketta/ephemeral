@@ -1,0 +1,16 @@
+# Keep secrets, caches, and dev artifacts out of the image build context
+# (the Dockerfile does `COPY . .` — .gitignore protects git, not layers).
+.env*
+*.pem
+
+# Tests and caches
+tests/
+.pytest_cache/
+__pycache__/
+*.pyc
+.coverage
+.venv*/
+
+# Docs and unrelated local apps
+docs/
+testapp/node_modules/

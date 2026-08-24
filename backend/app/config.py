@@ -26,6 +26,15 @@ class Settings(BaseSettings):
     github_webhook_secret: str = ""
     github_api_base_url: str = "https://api.github.com"
 
+    @property
+    def secret_configured(self) -> bool:
+        """True when a real webhook secret is configured.
+
+        A blank or whitespace-only secret means HMAC would be keyed with
+        public knowledge; callers must treat this as unconfigured.
+        """
+        return bool(self.github_webhook_secret.strip())
+
     docker_host: str = "unix:///var/run/docker.sock"
 
     traefik_domain: str = "ephemeral.local"

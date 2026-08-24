@@ -195,3 +195,13 @@ class TestWebhookRefusesWhenUnconfigured:
                 response = test_client.get("/health")
         assert response.status_code == 200
         assert response.json()["status"] == "ok"
+        assert response.json()["webhook"] == "unconfigured"
+
+    def test_health_reports_webhook_configured_when_secret_set(self) -> None:
+        from app.main import app as main_app
+
+        with patch("app.main.init_db", new_callable=AsyncMock):
+            with TestClient(main_app) as test_client:
+                response = test_client.get("/health")
+        assert response.status_code == 200
+        assert response.json()["webhook"] == "configured"

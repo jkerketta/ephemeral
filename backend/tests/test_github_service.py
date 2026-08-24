@@ -193,6 +193,57 @@ class TestWebhookVerification:
         with pytest.raises(WebhookVerificationError, match="Invalid signature"):
             service.validate_webhook_signature(b"payload", "sha256=" + "0" * 63)
 
+    def _blank_secret_service(
+        self,
+        secret: str,
+        rsa_key_pair: tuple[str, str],
+        tmp_path: MagicMock,
+    ) -> GitHubService:
+        key_path = tmp_path / "blank-key.pem"
+        key_path.write_text(rsa_key_pair[0])
+        return GitHubService(
+            Settings(
+                github_app_id="12345",
+                github_app_private_key_path=str(key_path),
+                github_webhook_secret=secret,
+            )
+        )
+
+    def test_blank_configured_secret_always_rejects(
+        self, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """CRITICAL-1 fail-closed: with no secret configured the HMAC key
+        would be public knowledge (empty string), so even a correctly
+        computed empty-key signature must be rejected."""
+        service = self._blank_secret_service("", rsa_key_pair, tmp_path)
+        payload = b'{"action": "opened"}'
+        forged = hmac.new(b"", payload, hashlib.sha256).hexdigest()
+
+        with pytest.raises(WebhookVerificationError) as excinfo:
+            service.validate_webhook_signature(payload, f"sha256={forged}")
+        assert "not configured" in str(excinfo.value)
+
+    def test_whitespace_only_configured_secret_rejects(
+        self, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """A whitespace-only configured secret is unconfigured."""
+        service = self._blank_secret_service("   ", rsa_key_pair, tmp_path)
+        payload = b'{"action": "opened"}'
+        forged = hmac.new(b"   ", payload, hashlib.sha256).hexdigest()
+
+        with pytest.raises(WebhookVerificationError, match="not configured"):
+            service.validate_webhook_signature(payload, f"sha256={forged}")
+
+    def test_blank_secret_rejects_before_signature_checks(
+        self, rsa_key_pair: tuple[str, str], tmp_path: MagicMock
+    ) -> None:
+        """Even a well-formed signature cannot pass without a secret —
+        rejection is unconditional, not comparison-based."""
+        service = self._blank_secret_service("", rsa_key_pair, tmp_path)
+
+        with pytest.raises(WebhookVerificationError, match="not configured"):
+            service.validate_webhook_signature(b"payload", "")
+
 
 class TestInstallationToken:
     """Tests for installation token exchange."""

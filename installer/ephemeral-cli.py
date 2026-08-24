@@ -144,8 +144,38 @@ def require_docker_running() -> None:
         )
 
 
+def effective_webhook_secret() -> str:
+    """Return the effective GITHUB_WEBHOOK_SECRET ('' when unconfigured).
+
+    The process environment wins over the .env file, mirroring how
+    docker compose resolves variables.
+    """
+    from_env = os.environ.get("GITHUB_WEBHOOK_SECRET")
+    if from_env is not None:
+        return from_env.strip()
+    return read_env_file().get("GITHUB_WEBHOOK_SECRET", "").strip()
+
+
+def require_webhook_secret() -> None:
+    """Refuse to start while the webhook secret is blank (fail-closed).
+
+    An empty secret makes HMAC signatures forgeable by anyone who can
+    reach /webhook — the orchestrator would then build and run
+    attacker-chosen code on this host.
+    """
+    if effective_webhook_secret():
+        return
+    fail(
+        "GITHUB_WEBHOOK_SECRET is not set; refusing to start. Without it, "
+        "anyone can forge GitHub webhooks and execute code on this host.\n"
+        "  Fix: set GITHUB_WEBHOOK_SECRET=<a long random string> in "
+        f"{ENV_FILE}, then re-run 'ephemeral start'."
+    )
+
+
 def cmd_start(_args: argparse.Namespace) -> None:
     require_docker_running()
+    require_webhook_secret()
     info("Starting the Ephemeral stack (traefik, ephemeral, db)...")
     run_compose("up", "-d")
     if wait_for_health(HEALTH_TIMEOUT_SECONDS):

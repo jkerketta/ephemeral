@@ -189,8 +189,17 @@ class GitHubService:
             True if signature is valid.
 
         Raises:
-            WebhookVerificationError: If signature is missing or invalid.
+            WebhookVerificationError: If signature is missing or invalid,
+                or if no webhook secret is configured (fail-closed).
         """
+        if not self._settings.secret_configured:
+            # Fail closed: an empty/whitespace secret is public knowledge
+            # and would let anyone forge valid signatures. Reject every
+            # delivery until GITHUB_WEBHOOK_SECRET is configured.
+            raise WebhookVerificationError(
+                "Webhook secret not configured; rejecting delivery"
+            )
+
         if not signature_header:
             raise WebhookVerificationError("Missing signature header")
 

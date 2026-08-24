@@ -4,15 +4,25 @@ Gate for the day the Ephemeral repository goes from private to public. Nothing
 here blocks development today; every item must be checked off before the repo
 visibility flips or the install one-liner is published anywhere.
 
-> **Source of truth pending.** The findings below are structural placeholders
-> derived from a repo walkthrough. They must be reconciled against the narrow
-> security audit at
-> [`data/ephemeral-security-audit/report.md`](../data/ephemeral-security-audit/report.md)
-> once that report exists.
+> **Audit status.** A narrow adversarial security review of v1.0.0 ran in
+> the operator workspace (not vendored into the repo). Headline findings and
+> their resolution:
 >
-> **TODO(audit-report):** import concrete findings, severities, and evidence
-> links from `data/ephemeral-security-audit/report.md` into §1–§3 and delete
-> this paragraph when the report lands.
+> - **CRITICAL-1 — blank `GITHUB_WEBHOOK_SECRET` accepted forged
+>   signatures** → fixed: fail-closed at startup (`/webhook` 503),
+>   per-delivery rejection, installer/CLI refusal.
+> - **CRITICAL-2 — PR-supplied compose ran with unfiltered Docker
+>   privileges; `ephemeral.harden=false` was PR-author-settable** → fixed:
+>   compose privilege filter with server-side trusted-repo allowlist;
+>   harden opt-out gated on server allowlist; bind mounts stripped from
+>   recreated web containers.
+> - **HIGH-1 — preview network naming broken by default / shared bridge
+>   with backend+Postgres when "fixed"** → fixed: explicit
+>   `ephemeral-proxy` network for previews+Traefik; backend+DB moved to a
+>   separate `ephemeral-control` network previews never join.
+>
+> Remaining lower-severity notes from that review are folded into §1 below.
+> Before publication, re-run the same review against final HEAD (§3).
 
 ---
 
@@ -27,28 +37,35 @@ published*, not against an older revision.
       `pr-{n}-{sanitized-repo}` sanitization (`[a-zA-Z0-9-]`, 64-char cap)
       prevents one tenant's PR from routing to another's container, including
       crafted repo names (`owner/re` vs `owner/re-x`, unicode/homoglyph names,
-      names differing only in stripped characters). TODO(audit-report): cite
-      fuzzing results if present.
+      names differing only in stripped characters). The narrow audit verified
+      payload fields are coerced/charset-filtered; re-confirm at final HEAD.
 - [ ] **Traefik router namespacing holds under concurrency.** Router/service
       names embed scope+PR number (`preview-{scope}-{n}`); verify two repos
       cannot overwrite each other's routes via label injection through their
       own compose files.
-- [ ] **Network isolation between previews.** All previews share the single
-      `ephemeral` bridge network (required for Traefik). Document or fix:
-      can preview A reach preview B directly by container name/IP? Is that
-      acceptable for the threat model? TODO(audit-report).
+- [ ] **Network isolation between previews.** Previews share the
+      `ephemeral-proxy` bridge (required for Traefik) plus their own compose
+      project network; backend+Postgres are on a separate
+      `ephemeral-control` network previews never join. Remaining question:
+      can preview A still reach preview B directly by IP on the proxy net?
+      Document whether that is acceptable for the threat model.
 - [ ] **Container hardening defaults verified live** (single-image flow and
       recreated compose web containers): `cap_drop=ALL`,
       `no-new-privileges`, read-only rootfs, `user=1000:1000`, `pids_limit`,
-      tmpfs `/tmp`. Confirm the `ephemeral.harden=false` escape hatch is
-      documented as dangerous and not settable by untrusted PR content alone.
+      tmpfs `/tmp`. The `ephemeral.harden=false` escape hatch is now honored
+      only for repos on `EPHEMERAL_HARDEN_OPTOUT_REPOS` and bind mounts are
+      stripped from recreated web containers — verify both live.
 - [ ] **Docker socket blast radius bounded.** The backend requires
-      `/var/run/docker.sock` (effectively host root). Enumerate mitigations:
-      socket-proxy option, dedicated VM, documented warning in README +
-      OPERATOR-RUNBOOK prereqs. TODO(audit-report): severity of socket-as-root.
+      `/var/run/docker.sock` mounted read-write (effectively host root);
+      the socket is also reachable by PR-built images unless compose files
+      mount it themselves — those are rejected by the privilege filter.
+      Enumerate mitigations: socket-proxy option, dedicated VM, documented
+      warning in README + OPERATOR-RUNBOOK prereqs.
 - [ ] **Webhook trust boundary.** HMAC-SHA256 verification rejects tampered
-      payloads (401); installation ID is not trusted without signature;
-      replay behavior assessed. TODO(audit-report): timestamp/tolerance policy.
+      payloads (401); blank secrets fail closed end-to-end;
+      `X-GitHub-Delivery` replay cache (bounded LRU + TTL) rejects
+      duplicates per repo. Decide whether a timestamp/tolerance policy is
+      additionally wanted.
 - [ ] **Teardown completeness.** Compose teardown runs `down -v`; single-image
       teardown removes containers and images. Verify no orphaned volumes,
       networks, or build caches accumulate cross-tenant (see
@@ -64,8 +81,8 @@ classic supply-chain target.
 
 - [ ] **Install command integrity.** Decide and document the canonical install
       invocation(s) exactly once (README, landing page, release notes) so
-      typosquatted variants are easy to distinguish. TODO(audit-report):
-      confirm which forms are blessed (git clone + run vs curl|sh).
+      typosquatted variants are easy to distinguish. The audit's posture:
+      bless `git clone` + run; keep the curl|sh form reserved (see §2.1).
 - [ ] **curl|sh safety posture.** If the piped form is enabled (see §2.1),
       document what it executes, keep the script idempotent, and make it fail
       closed rather than prompting mid-pipe where possible.
@@ -79,8 +96,8 @@ classic supply-chain target.
       for keys/webhook secrets (e.g. `git log -p | grep` + gitleaks/trufflehog
       run). Rotate anything ever committed, even once.
 - [ ] **Installer prompt injection.** Installer reads prompts from `/dev/tty`;
-      confirm hostile terminal environments cannot pre-fill values silently.
-      TODO(audit-report).
+      confirm hostile terminal environments cannot pre-fill values silently
+      (the audit found no silent pre-fill path; re-confirm).
 
 ### 1.3 Public security promises & docs
 
@@ -168,13 +185,13 @@ No LICENSE file exists today ("private project" note in README). Choose
 ## 3. Final gate
 
 - [ ] **Re-run the narrow audit against final HEAD.** Once every §1–§2 item is
-      done and the publication commit is cut, re-execute the audit procedure
-      that produced `data/ephemeral-security-audit/report.md` against that
-      exact commit and record a dated addendum section in the report:
+      done and the publication commit is cut, re-execute the same adversarial
+      security review against that exact commit and record a dated addendum:
 
-      > TODO(audit-report): append "Re-audit @ <sha>, <date>: N findings,
-      > M resolved, K accepted" — publication is blocked until this line
-      > shows zero unresolved high/critical findings.
+      > Append "Re-audit @ <sha>, <date>: N findings, M resolved, K
+      > accepted" to the vendored status block at the top of this file —
+      > publication is blocked until it shows zero unresolved high/critical
+      > findings.
 
 - [ ] Full local validation suite green (VALIDATION §1–§2).
 - [ ] Live-host validation green on the release candidate

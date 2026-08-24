@@ -24,7 +24,6 @@ or your dev clone).
 >    `api@internal` router, so the API/dashboard is unreachable. See Step 1.4.
 >
 > Gap 1 is verified automatically by [`scripts/smoke-check.sh`](../scripts/smoke-check.sh).
-
 ---
 
 ## 0. Prerequisites
@@ -32,7 +31,7 @@ or your dev clone).
 | # | Requirement | Minimum | Verify with |
 |---|---|---|---|
 | P1 | Host OS | Linux (any recent distro) or macOS 13+; x86_64 or arm64 | `uname -a` |
-| P2 | Docker Engine + Compose v2 plugin | Engine ≥ 24, `docker compose v2.x` | `docker version --format '{{.Server.Version}}' && docker compose version` |
+| P2 | Docker Engine + Compose v2 plugin | Engine ≥ 24, Compose ≥ v2.21 (`ps --format` Go templates) | `docker version --format '{{.Server.Version}}' && docker compose version` |
 | P3 | Free ports on host | 80 (Traefik web); 8080 optional (dashboard/API) | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
 | P4 | Wildcard DNS for preview hosts | `pr-{n}-{repo}.<domain>` must resolve to the host | see DNS box below |
 | P5 | Ephemeral installed & configured | `.env` with `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `TRAEFIK_DOMAIN` set | `grep -c '^GITHUB_APP_ID=..' ~/.ephemeral/.env` → `1` |
@@ -174,13 +173,37 @@ state only) then `ephemeral start`.
 bash scripts/smoke-check.sh
 ```
 
-Expected: five `PASS` lines (stack-up, backend-health, docker-from-backend,
-db-reachable, table-queryable, leftover-scan) and exit code 0.
+Expected: **seven** `PASS` lines — stack-up-running, backend-health-via-traefik,
+docker-daemon-from-backend, db-reachable-from-backend,
+preview-environments-table-queryable, traefik-api-responds, leftover-resource-scan
+— and exit code 0. The script fails fast: the first `FAIL` stops the run, so
+fix that check's inline remediation hint and re-run.
 
-If instead any line prints `FAIL ...`: fix that check's remediation hint
-printed inline, then re-run. Use `--with-preview` (Step 4) once the basics
-pass. This command replaces manual re-checking for everything except the
-GitHub round-trips in §2–§3.
+If instead the run stops early at `FAIL docker-daemon-from-backend` on an
+upgraded install: the backend image predates the bundled Docker CLI —
+rebuild (`docker compose build ephemeral`, Step 0.3). If it stops at
+`FAIL traefik-api-responds`: apply the Step 1.4 note below (Traefik API),
+then continue. Use `--with-preview` (Step 4) once the basics pass. This
+command replaces manual re-checking for everything except the GitHub
+round-trips in §2–§3.
+
+### Step 1.4 — Traefik API reachability *(known gap #2)*
+
+The static config enables the dashboard without an insecure endpoint and
+defines no `api@internal` router, so :8080 serves nothing and the API is
+unroutable by default. If you want the API for verification (and
+`smoke-check.sh` uses it as a fallback), add to the `ephemeral` service
+labels in `docker-compose.yml`:
+
+```yaml
+labels:
+  - "traefik.http.routers.api.rule=Host(`traefik.<TRAEFIK_DOMAIN>`)"
+  - "traefik.http.routers.api.service=api@internal"
+```
+
+then `ephemeral stop && ephemeral start`. Expected: `curl -H 'Host:
+traefik.<domain>' http://localhost/api/version` returns JSON. Skip this if
+you don't need the API — nothing else in this runbook depends on it.
 
 ---
 

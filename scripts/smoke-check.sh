@@ -65,6 +65,7 @@ DOMAIN="$(read_traefik_domain)"
 DOMAIN="${DOMAIN:-ephemeral.local}"
 FAKE_HOST="smoke-fake-preview.${DOMAIN}"
 FAKE_CONTAINER="ephemeral-smoke-fake-preview"
+FAKE_SEEDED=false
 
 RESULTS=()
 
@@ -243,7 +244,7 @@ check_traefik_api() {
 
 # --- seeded fake preview (--with-preview) -------------------------------------
 seed_fake_preview() {
-  docker run -d --name "${FAKE_CONTAINER}" \
+  if docker run -d --name "${FAKE_CONTAINER}" \
     --label ephemeral.preview=true \
     --label traefik.enable=true \
     --label "traefik.http.routers.smoke-fake.rule=Host(\`${FAKE_HOST}\`)" \
@@ -251,13 +252,27 @@ seed_fake_preview() {
     --label 'traefik.http.routers.smoke-fake.service=smoke-fake' \
     --label 'traefik.http.services.smoke-fake.loadbalancer.server.port=80' \
     --network ephemeral-proxy \
-    traefik/whoami >/dev/null
+    traefik/whoami >/dev/null; then
+    FAKE_SEEDED=true
+  else
+    return 1
+  fi
 }
 
 # shellcheck disable=SC2329
 cleanup_fake_preview() {
   docker rm -f "${FAKE_CONTAINER}" >/dev/null 2>&1 || true
 }
+
+# Interrupted runs must not leak the seeded fake preview: the trap fires
+# on EXIT/INT/TERM and is a no-op until a seed actually succeeded.
+# shellcheck disable=SC2329
+cleanup_if_seeded() {
+  if [[ "${FAKE_SEEDED}" == true ]]; then
+    cleanup_fake_preview
+  fi
+}
+trap cleanup_if_seeded EXIT INT TERM
 
 # shellcheck disable=SC2329
 check_seeded_routing() {
@@ -272,7 +287,7 @@ check_seeded_routing() {
   case "${body}" in
     *"Hostname:"*) printf 'whoami answered for Host %s' "${FAKE_HOST}" ;;
     *)
-      cleanup_fake_preview
+      # Cleanup is handled by the EXIT/INT/TERM trap.
       printf 'no response for Host %s within 10s' "${FAKE_HOST}"
       return 1
       ;;
@@ -284,14 +299,12 @@ check_routers_count() {
   local body=""
   if ! body="$(curl -fsS --max-time 5 http://127.0.0.1:8080/api/http/routers 2>/dev/null ||
                curl -fsS --max-time 5 -H "Host: ${DOMAIN}" http://127.0.0.1/api/http/routers 2>/dev/null)"; then
-    cleanup_fake_preview
     printf 'Traefik API routers endpoint unreachable'
     return 1
   fi
   case "${body}" in
     *'"smoke-fake"'*) printf 'router smoke-fake registered (routers > 0)' ;;
     *)
-      cleanup_fake_preview
       printf 'router smoke-fake absent from Traefik API'
       return 1
       ;;
@@ -310,15 +323,21 @@ check_seeded_cleanup() {
 }
 
 # --- check_leftover_scan ------------------------------------------------------
-# Zero containers/volumes/images left over from previews when none should be
-# active: containers labelled ephemeral.preview=true, anything named/matching
-# ephemeral-pr-* (containers, compose volumes), and ephemeral-preview* images.
+# Zero leftovers when no preview should be active. Scans, per its contract:
+# containers labelled ephemeral.preview=true AND anything named
+# ephemeral-pr-* (covers compose sidecars like a stack's db, which carry no
+# preview label), ephemeral-pr-* compose volumes, and ephemeral-preview*
+# images. The fake preview container is NOT excluded — if it leaks, this
+# check must say so.
 # shellcheck disable=SC2329
 check_leftover_scan() {
   local leftovers=0 name
   while read -r name; do
-    [[ -n "${name}" && "${name}" != "${FAKE_CONTAINER}" ]] && leftovers=$((leftovers + 1))
+    [[ -n "${name}" ]] && leftovers=$((leftovers + 1))
   done < <(docker ps -a --filter 'label=ephemeral.preview=true' --format '{{.Names}}')
+  while read -r name; do
+    [[ -n "${name}" ]] && leftovers=$((leftovers + 1))
+  done < <(docker ps -a --filter 'name=ephemeral-pr-' --format '{{.Names}}')
   while read -r name; do
     [[ -n "${name}" ]] && leftovers=$((leftovers + 1))
   done < <(docker volume ls -q | grep '^ephemeral-pr-' || true)
@@ -328,7 +347,7 @@ check_leftover_scan() {
   if [[ "${leftovers}" -eq 0 ]]; then
     printf 'zero preview containers/volumes/images remaining'
   else
-    printf '%d leftover artifact(s): preview-labelled containers, ephemeral-pr-* volumes or ephemeral-preview* images' "${leftovers}"
+    printf '%d leftover artifact(s): preview-labelled or ephemeral-pr-* named containers, ephemeral-pr-* volumes or ephemeral-preview* images' "${leftovers}"
     return 1
   fi
 }

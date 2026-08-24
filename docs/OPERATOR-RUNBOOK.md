@@ -238,8 +238,8 @@ If instead you see `404 page not found`: Traefik has no router for that Host
 — `docker inspect ephemeral-pr-<n>-… --format '{{json .Config.Labels}}' | jq`
 must contain `traefik.http.routers.preview-<scope>-<n>.rule=Host(...)`;
 if the labels look right but routing still 404s, confirm the container is on
-the shared network: `docker inspect <name> --format '{{json .NetworkSettings.Networks}}' | jq 'keys'`
-must include `ephemeral`. If DNS fails from your laptop (not via curl on the
+the shared proxy network: `docker inspect <name> --format '{{json .NetworkSettings.Networks}}' | jq 'keys'`
+must include `ephemeral-proxy`. If DNS fails from your laptop (not via curl on the
 host), revisit prerequisite P4.
 
 ### Step 2.4 — Comment + commit status
@@ -316,7 +316,8 @@ docker inspect "$PROJECT"-web-1 --format '{{json .NetworkSettings.Networks}}' | 
 
 Expected: labels include `ephemeral.preview=true`, `ephemeral.pr=<n>`, and the
 `Host(...)` Traefik rule; networks include **both** the project network (so
-`db` DNS resolves) and `ephemeral`.
+`db` DNS resolves) and `ephemeral-proxy` — and never `ephemeral-control`
+(the backend/Postgres network previews must stay off).
 
 If instead the recreated web container lost its project network: that breaks
 cross-service DNS — file an issue; `attach_traefik` is supposed to reconnect
@@ -367,14 +368,14 @@ docker network ls --format '{{.Name}}' | grep "${PROJECT//-/_}"
 ```
 
 Expected: **no output for all three** — containers gone, volumes gone (this is
-`down -v`, mandatory for stacks), compose network gone. The shared `ephemeral`
-network must still exist:
+`down -v`, mandatory for stacks), compose network gone. The shared
+`ephemeral-proxy` network must still exist (other previews / Traefik depend on it):
 
 ```sh
-docker network ls --format '{{.Name}}' | grep -x ephemeral
+docker network ls --format '{{.Name}}' | grep -x ephemeral-proxy
 ```
 
-Expected: `ephemeral`.
+Expected: `ephemeral-proxy`.
 
 If instead volumes lingered: teardown fell back to best-effort mode; run the
 §5 rollback one-liner and file an issue with the log excerpt.
@@ -395,7 +396,7 @@ Expected: all base checks PASS, plus `PASS seeded-preview-routing`,
 removes its own `whoami` container afterwards).
 
 If instead `seeded-preview-routing` fails: Traefik's docker provider isn't
-picking up labels — verify `providers.docker.network=ephemeral` in
+picking up labels — verify `providers.docker.network=ephemeral-proxy` in
 `traefik/traefik.yml` matches the network the fake container was attached to.
 
 ---

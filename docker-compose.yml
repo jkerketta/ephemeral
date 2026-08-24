@@ -12,7 +12,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
     networks:
-      - ephemeral
+      - ephemeral-proxy
 
   ephemeral:
     build: ./backend
@@ -38,7 +38,8 @@ services:
       db:
         condition: service_healthy
     networks:
-      - ephemeral
+      - ephemeral-proxy
+      - ephemeral-control
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.ephemeral.rule=Host(`${TRAEFIK_DOMAIN:-ephemeral.local}`)"
@@ -62,10 +63,18 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
-      - ephemeral
+      - ephemeral-control
 
 networks:
-  ephemeral:
+  # Shared proxy network: previews attach here so Traefik can route them.
+  # The explicit name must match NETWORK_NAME in backend/app/services/
+  # docker.py and providers.docker.network in traefik/traefik.yml.
+  ephemeral-proxy:
+    name: ephemeral-proxy
+    driver: bridge
+  # Control plane: backend + Postgres only. Preview containers are never
+  # attached to this network (the backend strips it on recreate).
+  ephemeral-control:
     driver: bridge
 
 volumes:

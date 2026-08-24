@@ -420,6 +420,48 @@ class TestAttachTraefik:
             new_container, aliases=["web", "proj-web-1"]
         )
 
+    def test_recreated_container_never_joins_control_network(
+        self, settings: Settings
+    ) -> None:
+        """HIGH-1 isolation: even if a PR's compose attached its web
+        service to the orchestrator's control network, the recreated
+        container must not rejoin it — previews reach Traefik via the
+        proxy network and nothing else crosses the trust boundary."""
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+
+        original_networks = {
+            "ephemeral-pr-7_default": {"Aliases": ["web"]},
+            "ephemeral-control": {"Aliases": []},
+        }
+        web_container = _make_container(
+            "web-id",
+            labels={"ephemeral.web": "true"},
+            name="proj-web-1",
+            networks=original_networks,
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web_container]
+        mock_client.containers.run.return_value = MagicMock()
+        project_net = MagicMock()
+        control_net = MagicMock()
+        mock_client.networks.get.side_effect = lambda name: {
+            "ephemeral-pr-7_default": project_net,
+            "ephemeral-control": control_net,
+        }[name]
+
+        service = DockerService(settings=settings)
+        service._client = mock_client
+
+        service.attach_traefik(["web-id"], 7)
+
+        reconnected = [
+            call.args[0] for call in mock_client.networks.get.call_args_list
+        ]
+        assert "ephemeral-control" not in reconnected
+        control_net.connect.assert_not_called()
+
     def test_preserves_cmd_entrypoint_workdir_user_and_volumes(
         self, settings: Settings
     ) -> None:

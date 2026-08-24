@@ -250,7 +250,7 @@ seed_fake_preview() {
     --label 'traefik.http.routers.smoke-fake.entrypoints=web' \
     --label 'traefik.http.routers.smoke-fake.service=smoke-fake' \
     --label 'traefik.http.services.smoke-fake.loadbalancer.server.port=80' \
-    --network ephemeral \
+    --network ephemeral-proxy \
     traefik/whoami >/dev/null
 }
 

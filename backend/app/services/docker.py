@@ -29,7 +29,16 @@ from app.models import PreviewEnvironment
 
 logger = logging.getLogger(__name__)
 
-NETWORK_NAME = "ephemeral"
+# Shared proxy network: previews attach here so Traefik (also on this
+# network) can route them. The name must match the explicit ``name:`` in
+# the root docker-compose.yml and providers.docker.network in
+# traefik/traefik.yml — Compose would otherwise create a per-project
+# prefixed network Traefik has no interface on.
+NETWORK_NAME = "ephemeral-proxy"
+# Control-plane network: the backend container and Postgres only.
+# Preview containers are never attached to it (attach_traefik strips it),
+# so PR workloads cannot reach the state DB or the orchestrator.
+CONTROL_NETWORK_NAME = "ephemeral-control"
 # Image repo-name prefixes owned by this service: per-SHA single-image
 # builds (ephemeral-preview:<sha>) and compose-built stack images
 # (<project>-<service> where project = ephemeral-pr-<n>-<repo>). Only
@@ -209,7 +218,12 @@ class DockerService:
         return self._client
 
     async def _ensure_network(self) -> None:
-        """Create the 'ephemeral' Docker network if it doesn't exist."""
+        """Create the shared proxy network if it doesn't exist.
+
+        In the compose deployment the network already exists (the root
+        docker-compose.yml declares it with the explicit name); this
+        covers host-run backends and standalone setups.
+        """
         def _create() -> None:
             client = self._get_client()
             try:
@@ -395,14 +409,17 @@ class DockerService:
         # Capture BEFORE removing: the new container must rejoin every
         # original network so compose service DNS (e.g. host "db") resolves,
         # keeping each network's original aliases. NETWORK_NAME is skipped
-        # here; containers.run attaches it directly. The container-name alias
-        # is re-added because the recreated container reuses that name.
+        # here; containers.run attaches it directly. CONTROL_NETWORK_NAME is
+        # dropped unconditionally: previews must never sit on the control
+        # plane, even if the PR's own compose file attached them there. The
+        # container-name alias is re-added because the recreated container
+        # reuses that name.
         networks_attrs = (
             (attrs.get("NetworkSettings") or {}).get("Networks") or {}
         )
         original_networks: dict[str, list[str]] = {}
         for net_name, net_config in networks_attrs.items():
-            if net_name == NETWORK_NAME:
+            if net_name in (NETWORK_NAME, CONTROL_NETWORK_NAME):
                 continue
             aliases = [
                 alias for alias in ((net_config or {}).get("Aliases") or []) if alias

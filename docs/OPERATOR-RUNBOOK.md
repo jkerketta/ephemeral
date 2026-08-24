@@ -14,15 +14,16 @@ or your dev clone).
 > **Known gaps found during prep (fix before the session).** These are
 > documented, not yet fixed:
 >
-> 1. The `ephemeral` backend container has **no Docker socket mount and no
->    docker CLI** (`docker-compose.yml` mounts only the GitHub App key; the
->    image is plain `python:3.12-slim`). Preview builds/teardowns executed by
->    the backend need both. See Step 0.3.
+> 1. ~~The `ephemeral` backend container has **no Docker socket mount and no
+>    docker CLI**~~ — **fixed**: the image now ships `git`, the Docker CLI,
+>    and the Compose v2 plugin, and the stack mounts the daemon socket
+>    read-write (Step 0.3 verifies it). If you are upgrading an existing
+>    install, run `docker compose build ephemeral` once after pulling.
 > 2. Traefik publishes port 8080 but serves nothing there: the static config
 >    enables `api.dashboard` without `api.insecure` and defines no
 >    `api@internal` router, so the API/dashboard is unreachable. See Step 1.4.
 >
-> Both are verified automatically by [`scripts/smoke-check.sh`](../scripts/smoke-check.sh).
+> Gap 1 is verified automatically by [`scripts/smoke-check.sh`](../scripts/smoke-check.sh).
 
 ---
 
@@ -82,7 +83,7 @@ If instead you see another process listed (often `nginx`/`apache2`):
 `sudo systemctl stop nginx apache2` (Linux) or stop the conflicting app;
 re-run until free.
 
-### Step 0.3 — Backend can reach Docker *(known gap — apply remediation first)*
+### Step 0.3 — Backend can reach Docker
 
 ```sh
 cd ~/.ephemeral
@@ -93,18 +94,15 @@ Expected: the same version string as Step 0.1 (daemon reachable from inside
 the backend container).
 
 If instead you see `OCI runtime exec failed: exec: "docker": executable file not found`:
-the backend image lacks the docker CLI and socket. Remediation (one-time,
-before `ephemeral start`):
+you are on a pre-upgrade image. Rebuild once so the image picks up the
+bundled Docker CLI + Compose plugin and the stack mounts the socket:
 
-1. In `backend/Dockerfile`, install the CLI, e.g.
-   `RUN apt-get update && apt-get install -y --no-install-recommends docker-cli docker-compose-plugin && rm -rf /var/lib/apt/lists/*`
-   (Debian-based base image).
-2. In `docker-compose.yml` under `services.ephemeral.volumes`, add
-   `- /var/run/docker.sock:/var/run/docker.sock` (read-write is required for
-   build/run/remove operations).
-3. Rebuild: `docker compose build ephemeral`.
+```sh
+git -C ~/.ephemeral pull --ff-only origin HEAD
+docker compose build ephemeral && ephemeral stop && ephemeral start
+```
 
-Until applied, Steps 2.x/3.x that depend on the backend orchestrating Docker
+Until rebuilt, Steps 2.x/3.x that depend on the backend orchestrating Docker
 will fail even though every other check passes.
 
 ### Step 0.4 — Start the stack

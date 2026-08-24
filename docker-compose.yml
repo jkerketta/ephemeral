@@ -29,7 +29,13 @@ services:
       - GITHUB_API_BASE_URL=${GITHUB_API_BASE_URL:-https://api.github.com}
       - TRAEFIK_DOMAIN=${TRAEFIK_DOMAIN:-ephemeral.local}
       - DEFAULT_PORT=${DEFAULT_PORT:-3000}
+      # Daemon endpoint used inside the container; override in .env to
+      # point at a socket proxy or remote daemon instead.
+      - DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
     volumes:
+      # Docker socket (read-write): the backend builds and runs preview
+      # containers, removes them on teardown, and prunes stale images.
+      - /var/run/docker.sock:/var/run/docker.sock
       # Host private key (path set in .env) mounted read-only into the
       # container. /dev/null fallback keeps the stack startable before the
       # key is configured; webhook processing then fails fast until set.

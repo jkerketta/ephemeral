@@ -30,6 +30,11 @@ from app.models import PreviewEnvironment
 logger = logging.getLogger(__name__)
 
 NETWORK_NAME = "ephemeral"
+# Image repo-name prefixes owned by this service: per-SHA single-image
+# builds (ephemeral-preview:<sha>) and compose-built stack images
+# (<project>-<service> where project = ephemeral-pr-<n>-<repo>). Only
+# these are ever force-deleted by the stale sweep.
+_SWEEPABLE_IMAGE_PREFIXES = ("ephemeral-preview:", "ephemeral-pr-")
 
 # Dedicated bounded pool for docker/git blocking work. Using the loop's
 # default executor (up to 32 threads) let a webhook flood of slow clones/
@@ -680,8 +685,8 @@ class DockerService:
                 tags = [
                     tag
                     for tag in (image.tags or [])
-                    if tag.rsplit("/", 1)[-1].split(":", 1)[0].startswith(
-                        "ephemeral"
+                    if tag.rsplit("/", 1)[-1].startswith(
+                        _SWEEPABLE_IMAGE_PREFIXES
                     )
                 ]
                 if not tags:
@@ -710,7 +715,7 @@ class DockerService:
             return await asyncio.get_running_loop().run_in_executor(
                 get_docker_executor(), _sweep
             )
-        except DockerServiceError as exc:
+        except (DockerServiceError, DockerException) as exc:
             logger.warning(
                 "Stale image sweep skipped: %s", exc, exc_info=True
             )

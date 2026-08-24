@@ -100,6 +100,51 @@ class TestIsConfiguredGate:
             record.levelname == "CRITICAL" for record in caplog.records
         )
 
+    @pytest.mark.asyncio
+    async def test_repeated_failures_do_not_reflood_critical_logs(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """While unconfigured every webhook would otherwise emit N
+        CRITICAL lines — a log-flood vector. Log the full set once; stay
+        quiet until the problem set actually changes."""
+        bad_settings = Settings(github_app_id="")
+        readiness.reset_validation()
+
+        with caplog.at_level("CRITICAL", logger="app.readiness"):
+            assert readiness.is_configured(bad_settings) is False
+            first_count = sum(
+                1 for r in caplog.records if r.levelname == "CRITICAL"
+            )
+            for _ in range(5):
+                assert readiness.is_configured(bad_settings) is False
+
+        second_count = sum(
+            1 for r in caplog.records if r.levelname == "CRITICAL"
+        )
+        assert first_count >= 1
+        assert second_count == first_count
+
+    @pytest.mark.asyncio
+    async def test_changed_problem_set_is_logged_again(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        readiness.reset_validation()
+        with caplog.at_level("CRITICAL", logger="app.readiness"):
+            readiness.is_configured(Settings(github_app_id=""))
+            before = sum(
+                1 for r in caplog.records if r.levelname == "CRITICAL"
+            )
+            # A different (larger) problem set must be reported.
+            readiness.is_configured(
+                Settings(github_app_id="", github_webhook_secret="")
+            )
+            after = sum(
+                1 for r in caplog.records if r.levelname == "CRITICAL"
+            )
+        assert after > before
+
     def test_valid_result_is_cached_until_reset(
         self, rsa_key_pair: tuple[str, str], tmp_path: object
     ) -> None:

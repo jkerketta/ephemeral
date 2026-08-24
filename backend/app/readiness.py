@@ -20,12 +20,14 @@ from app.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 _validated: bool = False
+_last_logged_problems: tuple[str, ...] = ()
 
 
 def reset_validation() -> None:
     """Clear cached validation state (used by tests)."""
-    global _validated  # noqa: PLW0603
+    global _validated, _last_logged_problems  # noqa: PLW0603
     _validated = False
+    _last_logged_problems = ()
 
 
 def find_config_problems(settings: Settings | None = None) -> list[str]:
@@ -58,18 +60,24 @@ def is_configured(settings: Settings | None = None) -> bool:
     failures are re-evaluated on each call so a fixed configuration is
     picked up without a restart where possible.
     """
-    global _validated  # noqa: PLW0603
+    global _validated, _last_logged_problems  # noqa: PLW0603
     if _validated:
         return True
 
     problems = find_config_problems(settings)
     if problems:
-        for problem in problems:
-            logger.critical(
-                "GitHub configuration invalid: %s "
-                "(webhook processing disabled until fixed)",
-                problem,
-            )
+        # Log the full problem set once per distinct set: while
+        # unconfigured every webhook re-checks, and re-emitting N
+        # CRITICAL lines per request would flood operator logs.
+        problem_set = tuple(problems)
+        if problem_set != _last_logged_problems:
+            for problem in problems:
+                logger.critical(
+                    "GitHub configuration invalid: %s "
+                    "(webhook processing disabled until fixed)",
+                    problem,
+                )
+            _last_logged_problems = problem_set
         return False
 
     logger.info("GitHub configuration validated")

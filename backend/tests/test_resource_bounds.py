@@ -233,3 +233,35 @@ class TestStaleImageSweep:
 
         assert removed == ["ephemeral-preview:old"]
         assert client.images.remove.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_lookalike_registry_images_are_not_swept(self) -> None:
+        """Only our known preview image patterns may be force-deleted —
+        an operator image merely named 'ephemeral-*' must survive."""
+        now = time.time()
+        service = DockerService()
+        lookalike = self._image(
+            ["myregistry/ephemeral-cache:v1"], now - 90 * 24 * 3600
+        )
+        compose_built = self._image(
+            ["ephemeral-pr-42-ownerrepo-web"], now - 30 * 24 * 3600
+        )
+
+        client = MagicMock()
+        client.images.list.return_value = [lookalike, compose_built]
+        with patch.object(service, "_get_client", return_value=client):
+            removed = await service.sweep_stale_images(max_age_days=7)
+
+        assert removed == ["ephemeral-pr-42-ownerrepo-web"]
+        client.images.remove.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_raw_docker_errors_are_swallowed(self) -> None:
+        """images.list() raising a raw docker error must not propagate."""
+        import docker as docker_lib
+
+        service = DockerService()
+        client = MagicMock()
+        client.images.list.side_effect = docker_lib.errors.APIError("boom")
+        with patch.object(service, "_get_client", return_value=client):
+            assert await service.sweep_stale_images() == []

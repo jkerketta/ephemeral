@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -20,6 +21,7 @@ from typing import Any
 
 import docker
 import git
+import yaml
 from docker.errors import DockerException, NotFound
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +31,16 @@ from app.models import PreviewEnvironment
 
 logger = logging.getLogger(__name__)
 
-NETWORK_NAME = "ephemeral"
+# Shared proxy network: previews attach here so Traefik (also on this
+# network) can route them. The name must match the explicit ``name:`` in
+# the root docker-compose.yml and providers.docker.network in
+# traefik/traefik.yml — Compose would otherwise create a per-project
+# prefixed network Traefik has no interface on.
+NETWORK_NAME = "ephemeral-proxy"
+# Control-plane network: the backend container and Postgres only.
+# Preview containers are never attached to it (attach_traefik strips it),
+# so PR workloads cannot reach the state DB or the orchestrator.
+CONTROL_NETWORK_NAME = "ephemeral-control"
 # Image repo-name prefixes owned by this service: per-SHA single-image
 # builds (ephemeral-preview:<sha>) and compose-built stack images
 # (<project>-<service> where project = ephemeral-pr-<n>-<repo>). Only
@@ -125,7 +136,13 @@ def find_compose_file(repo_path: Path) -> Path | None:
 
 
 def _volumes_from_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Convert container ``Mounts`` into ``containers.run`` volumes kwargs."""
+    """Convert container ``Mounts`` into ``containers.run`` volumes kwargs.
+
+    Bind mounts are dropped unconditionally: PR-supplied binds can point
+    anywhere on the host (including ``/`` and the docker socket), so only
+    named volumes survive the recreate. Compose project internals stay
+    intact on the stack's own network.
+    """
     volumes: dict[str, Any] = {}
     for mount in mounts or []:
         mount_type = mount.get("Type")
@@ -133,7 +150,7 @@ def _volumes_from_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, Any]:
         if mount_type == "volume":
             source = mount.get("Name")
         elif mount_type == "bind":
-            source = mount.get("Source")
+            continue  # never re-bind host paths into preview containers
         else:
             continue
         if not source or not destination:
@@ -183,6 +200,102 @@ class DockerServiceError(Exception):
     """Base exception for Docker service errors."""
 
 
+# --- Compose privilege filter (CRITICAL-2) ----------------------------------
+
+_SOCK = "/var/run/docker.sock"
+_HOST_ROOT = "/"
+
+
+def _normalized(path: str | None) -> str:
+    """Canonical form used for deny-pattern matching only.
+
+    Collapses ``.``, ``..``, and duplicate slashes so non-canonical
+    spellings of the docker socket or host root cannot slip past the
+    comparisons; callers keep the raw entry in error messages.
+    """
+    stripped = (path or "").strip()
+    if not stripped:
+        return ""
+    normalized = posixpath.normpath(stripped)
+    # "/" stays distinguishable from the empty string so the
+    # host-root check still matches.
+    return normalized or "/"
+
+
+def _short_mount_parts(entry: str) -> tuple[str, str] | None:
+    """Split a short-form volume ``src:dst[:mode]`` into (src, dst).
+
+    Returns None for named/anonymous volumes (no leading slash), which
+    are never host binds. Windows drive-letter paths don't occur on the
+    Linux daemon this service targets.
+    """
+    parts = entry.split(":")
+    if len(parts) < 2:
+        return None
+    source, destination = parts[0], parts[1]
+    if not source.startswith("/") and not destination.startswith("/"):
+        return None
+    return source, destination
+
+
+def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
+    """Return human-readable violations of the preview privilege policy.
+
+    Rejects, per service: docker.sock mounts, privileged mode, host or
+    numeric PID namespaces, host networking, and bind-mounts of the host
+    root. Everything a PR's compose declares otherwise stays allowed —
+    the recreated web container is hardened separately.
+    """
+    violations: list[str] = []
+    services = document.get("services") or {}
+    for service_name, service in sorted(services.items()):
+        where = f"service '{service_name}'"
+
+        if service.get("privileged") is True:
+            violations.append(f"{where}: privileged: true")
+
+        pid = service.get("pid")
+        if pid is not None and str(pid).strip().lower() != "private":
+            # "host" shares the host PID table; numbers pin an arbitrary
+            # namespace value. Only "private" (or unset) is allowed.
+            violations.append(
+                f"{where}: pid: {pid} (only 'private' is allowed)"
+            )
+
+        network_mode = service.get("network_mode")
+        if network_mode is not None and str(network_mode).lower() == "host":
+            violations.append(f"{where}: network_mode: host")
+
+        volumes = service.get("volumes") or []
+        for entry in volumes:
+            long_form = (
+                isinstance(entry, dict)
+                and str(entry.get("type", "volume")).lower() == "bind"
+            )
+            if isinstance(entry, dict):
+                source = str(entry.get("source") or "")
+                target = str(entry.get("target") or "")
+                is_bind = long_form
+            else:
+                parsed = _short_mount_parts(str(entry))
+                if parsed is None:
+                    continue
+                source, target = parsed
+                is_bind = True
+
+            if not is_bind:
+                continue
+            if _normalized(source) == _SOCK or _normalized(target) == _SOCK:
+                violations.append(f"{where}: mounts {entry}")
+            elif _normalized(source) == _HOST_ROOT or _normalized(
+                source
+            ).startswith("/.."):
+                violations.append(
+                    f"{where}: bind-mounts the host root ({entry})"
+                )
+    return violations
+
+
 class DockerService:
     """Docker container operations for preview environments."""
 
@@ -209,7 +322,12 @@ class DockerService:
         return self._client
 
     async def _ensure_network(self) -> None:
-        """Create the 'ephemeral' Docker network if it doesn't exist."""
+        """Create the shared proxy network if it doesn't exist.
+
+        In the compose deployment the network already exists (the root
+        docker-compose.yml declares it with the explicit name); this
+        covers host-run backends and standalone setups.
+        """
         def _create() -> None:
             client = self._get_client()
             try:
@@ -222,6 +340,48 @@ class DockerService:
         await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _create)
 
     # --- Docker Compose stack support (Phase 4) ---
+
+    def _enforce_compose_privilege_policy(
+        self, compose_file: Path, repo_full_name: str | None
+    ) -> None:
+        """Reject compose files declaring host-privileged constructs.
+
+        Fail-closed: an unparseable file or a repo that is not explicitly
+        trusted both end up filtered.
+        """
+        if repo_full_name and (
+            repo_full_name.strip().lower()
+            in self._settings.compose_trusted_repos_set
+        ):
+            logger.info(
+                "Compose privilege filter skipped: %s is on the trusted "
+                "repo allowlist",
+                repo_full_name,
+            )
+            return
+
+        try:
+            document = yaml.safe_load(compose_file.read_text())
+        except (OSError, yaml.YAMLError) as exc:
+            raise DockerServiceError(
+                f"Cannot parse compose file {compose_file.name}: {exc}"
+            ) from exc
+
+        if not isinstance(document, dict):
+            raise DockerServiceError(
+                f"Compose file {compose_file.name} is not a valid "
+                "compose document"
+            )
+
+        violations = compose_privilege_violations(document)
+        if violations:
+            detail = "; ".join(violations)
+            raise DockerServiceError(
+                "Compose file rejected by the preview privilege policy "
+                f"({detail}). PR-supplied stacks may not mount the Docker "
+                "socket or host root, run privileged, use host PIDs or "
+                "host networking."
+            )
 
     def has_compose(self, repo_path: Path) -> bool:
         """Return True when the repo contains a canonical compose file."""
@@ -236,12 +396,24 @@ class DockerService:
         project: str,
         repo_path: Path,
         compose_file: Path | None = None,
+        *,
+        repo_full_name: str | None = None,
     ) -> list[str]:
         """Bring up a Compose stack. Runs in thread pool.
 
         Runs ``docker compose -p <project> [-f <file>] up -d --build``
         inside ``repo_path``, then returns the stack's container IDs.
+
+        The compose file is parsed first and rejected unless every
+        service stays inside the preview privilege policy. Repos on the
+        server-side ``EPHEMERAL_COMPOSE_TRUSTED_REPOS`` allowlist skip
+        the filter; unknown repos are never trusted.
         """
+        if compose_file is not None:
+            self._enforce_compose_privilege_policy(
+                compose_file, repo_full_name
+            )
+
         cmd_base = ["docker", "compose", "-p", project]
         if compose_file is not None:
             cmd_base += ["-f", str(compose_file)]
@@ -331,6 +503,8 @@ class DockerService:
         container_ids: list[str],
         pr_number: int,
         repo_scope: str | None = None,
+        *,
+        repo_full_name: str | None = None,
     ) -> str:
         """Attach a Compose stack's web service to Traefik. Runs in thread pool.
 
@@ -340,11 +514,15 @@ class DockerService:
         recreated container is reconnected to every network the original
         belonged to with its original aliases (compose service DNS like
         ``db`` keeps resolving) and its Cmd/Entrypoint/volumes/WorkingDir/
-        User are preserved.
+        User are preserved. Bind mounts are never preserved: a PR-declared
+        bind can point anywhere on the host filesystem.
 
         Set label ``ephemeral.harden=false`` on the web service to opt out
-        of read_only/user/pids_limit/tmpfs hardening (e.g. for images that
-        need a writable root filesystem).
+        of read_only/user/pids_limit/tmpfs hardening — honored only when
+        the owning repo is on the server-side
+        ``EPHEMERAL_HARDEN_OPTOUT_REPOS`` allowlist; for everyone else the
+        label is ignored (fail-closed) and full hardening applies.
+        ``cap_drop ALL`` + ``no-new-privileges`` always apply.
 
         Returns the preview URL for the PR.
         """
@@ -395,14 +573,17 @@ class DockerService:
         # Capture BEFORE removing: the new container must rejoin every
         # original network so compose service DNS (e.g. host "db") resolves,
         # keeping each network's original aliases. NETWORK_NAME is skipped
-        # here; containers.run attaches it directly. The container-name alias
-        # is re-added because the recreated container reuses that name.
+        # here; containers.run attaches it directly. CONTROL_NETWORK_NAME is
+        # dropped unconditionally: previews must never sit on the control
+        # plane, even if the PR's own compose file attached them there. The
+        # container-name alias is re-added because the recreated container
+        # reuses that name.
         networks_attrs = (
             (attrs.get("NetworkSettings") or {}).get("Networks") or {}
         )
         original_networks: dict[str, list[str]] = {}
         for net_name, net_config in networks_attrs.items():
-            if net_name == NETWORK_NAME:
+            if net_name in (NETWORK_NAME, CONTROL_NETWORK_NAME):
                 continue
             aliases = [
                 alias for alias in ((net_config or {}).get("Aliases") or []) if alias
@@ -431,9 +612,33 @@ class DockerService:
             "security_opt": ["no-new-privileges:true"],
         }
 
-        harden = (
-            stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower() != "false"
+        harden_requested = (
+            stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower()
+            != "false"
         )
+        repo_allowlisted = bool(
+            repo_full_name
+            and repo_full_name.strip().lower()
+            in self._settings.harden_optout_repos_set
+        )
+        harden = True
+        if not harden_requested:
+            if repo_allowlisted:
+                logger.info(
+                    "Hardening relaxed for pr=%d (repo %s is on the "
+                    "harden opt-out allowlist)",
+                    pr_number,
+                    repo_full_name,
+                )
+                harden = False
+            else:
+                logger.warning(
+                    "Ignoring ephemeral.harden=false for pr=%d: repo %s "
+                    "is not on the server-side harden opt-out allowlist "
+                    "(EPHEMERAL_HARDEN_OPTOUT_REPOS)",
+                    pr_number,
+                    repo_full_name,
+                )
         if harden:
             run_kwargs.update(
                 read_only=True,

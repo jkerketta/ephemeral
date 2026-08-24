@@ -251,7 +251,13 @@ if [[ -z "${KEY_PATH}" ]]; then
   warn "GITHUB_APP_PRIVATE_KEY_PATH is not set; set it later in ${ENV_FILE}."
 fi
 if [[ -z "${WEBHOOK_SECRET}" ]]; then
-  warn "GITHUB_WEBHOOK_SECRET is not set; set it later in ${ENV_FILE}."
+  # Fail closed: without this secret anyone who finds the tunnel URL can
+  # forge signed webhooks and make Ephemeral build and run attacker-chosen
+  # code on the host. The backend also refuses every delivery until it is
+  # configured, so completing the install would buy nothing.
+  die "GITHUB_WEBHOOK_SECRET is not set; refusing to complete the install.
+  Fix: edit ${ENV_FILE} and set GITHUB_WEBHOOK_SECRET=<a long random string>
+       (e.g. \$(openssl rand -hex 32)), then re-run this installer."
 fi
 
 umask 077

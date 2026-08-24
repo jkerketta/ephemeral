@@ -3,6 +3,67 @@
 All notable changes to Ephemeral are documented here. Versions follow the
 `APP_VERSION` reported by `GET /health`.
 
+## Unreleased — Security hardening
+
+Final security round implementing the recorded captain decisions from the
+adversarial security review and retro-audit of v1.0.0.
+
+### Fail-closed webhook secret (CRITICAL-1)
+- A blank (or whitespace-only) `GITHUB_WEBHOOK_SECRET` previously keyed
+  HMAC with the empty string — public knowledge — so anyone who could
+  reach `/webhook` could forge signed webhooks and trigger builds of
+  attacker-chosen repos. Now:
+  - `validate_webhook_signature` rejects every delivery while no secret
+    is configured, before any comparison.
+  - The installer refuses to complete and `ephemeral start` refuses to
+    start while the secret is blank, naming the exact `.env` fix.
+  - Startup logs CRITICAL without crash-looping; `/webhook` returns 503
+    until configured; `/health` stays green and reports
+    `"webhook": "unconfigured"` so the gap is observable.
+
+### Completed socket-mounted topology + network redesign (retro CRITICAL, HIGH-1)
+- The documented compose deployment previously could not orchestrate
+  previews at all: the backend image lacked `git`, the Docker CLI, and
+  the Compose v2 plugin, and no daemon socket was mounted. The image now
+  installs all three (arch-aware static CLI + compose plugin) and the
+  stack mounts `/var/run/docker.sock` read-write.
+- The shared preview network now has an explicit literal name,
+  `ephemeral-proxy`, referenced identically by `NETWORK_NAME`,
+  `docker-compose.yml`, and Traefik's `providers.docker.network`.
+  Previously Compose created a per-project prefixed network Traefik had
+  no interface on, so preview URLs were unroutable by default.
+- Backend and Postgres moved to a separate `ephemeral-control` network.
+  Previews attach only to their compose-project network(s) plus
+  `ephemeral-proxy`; even a PR compose that joins its web service to the
+  control net is stripped on recreate. PR workloads can no longer reach
+  the state DB or orchestrator.
+
+### Server-side harden policy (CRITICAL-2)
+- `ephemeral.harden=false` was settable by any PR author in their own
+  compose labels, shedding read_only/pids_limit/tmpfs from their web
+  container. It is now honored only for repos on the operator's
+  `EPHEMERAL_HARDEN_OPTOUT_REPOS` allowlist; for everyone else the label
+  is ignored and full hardening applies. `cap_drop ALL` +
+  `no-new-privileges` always survive.
+- Compose files are parsed before bring-up; stacks whose services
+  declare Docker socket mounts, `privileged: true`, host or numeric PIDs,
+  `network_mode: host`, or bind-mounts of `/` are rejected with a clear
+  error. Escape hatch: `EPHEMERAL_COMPOSE_TRUSTED_REPOS` (fail-closed
+  for unknown repos).
+- Bind mounts declared by the PR never survive the web-container
+  recreate regardless of allowlist; named volumes do.
+
+### Host-prep follow-ups (PR #11 review)
+- `smoke-check.sh`: EXIT/INT/TERM trap removes seeded fake previews
+  (interrupted runs used to leak them); leftover scan now covers
+  containers named `ephemeral-pr-*` and no longer masks fake-container
+  leaks.
+- Operator runbook: corrected expected smoke-check output (seven checks),
+  added the missing Step 1.4 (Traefik API gap), stated the Compose ≥
+  v2.21 floor, marked the socket/CLI gap fixed with an upgrade path.
+- Pre-publication checklist: vendored audit-findings status replaces the
+  dead out-of-repo report link.
+
 ## 1.0.0 — 2026-08-23
 
 First complete release: every pull request on an installed repository gets a

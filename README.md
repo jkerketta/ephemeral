@@ -74,6 +74,13 @@ Preview hostnames include a sanitized repo scope —
 repositories, and compose projects are named
 `ephemeral-pr-{n}-{owner}{repo}`.
 
+### Network topology
+
+Previews attach only to their own compose-project network plus the shared
+`ephemeral-proxy` bridge that Traefik also sits on. The backend and Postgres
+live on a separate `ephemeral-control` network that preview containers never
+join — PR workloads cannot reach the state DB or the orchestrator.
+
 ## Development
 
 ```bash
@@ -129,3 +136,23 @@ so volumes do not outlive the PR. A working example lives in
 [`testapp/`](./testapp) (Next.js + Prisma + Postgres), also mirrored at
 [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app).
 Repos without a compose file keep using the single-Dockerfile flow unchanged.
+
+### Preview security policy
+
+PR content runs code on your host — that is the product. The backend enforces
+proportionate guardrails server-side:
+
+- Compose files are parsed before `docker compose up`; stacks declaring
+  Docker socket mounts, `privileged: true`, host/numeric PIDs,
+  `network_mode: host`, or bind-mounts of `/` are rejected — unless the repo
+  is on the operator's `EPHEMERAL_COMPOSE_TRUSTED_REPOS` allowlist.
+- The recreated web container is always hardened with `cap_drop ALL` and
+  `no-new-privileges`, plus read-only rootfs / pids cap / tmpfs unless the
+  owning repo is on `EPHEMERAL_HARDEN_OPTOUT_REPOS` (the
+  `ephemeral.harden=false` label alone is ignored).
+- Bind mounts declared by the PR never survive the web-container recreate;
+  named volumes do.
+- A blank `GITHUB_WEBHOOK_SECRET` fails closed: the installer and
+  `ephemeral start` refuse to proceed, `/webhook` returns 503, and every
+  delivery is rejected until the secret is set (`/health` reports
+  `"webhook": "unconfigured"`).

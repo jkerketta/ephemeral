@@ -6,7 +6,7 @@ deploying Ephemeral (backend + Traefik) against a GitHub App installation.
 ## Prerequisites
 
 - Ephemeral backend running with access to the Docker daemon
-- Traefik listening on the `ephemeral` Docker network and serving
+- Traefik listening on the `ephemeral-proxy` Docker network and serving
   `*.ephemeral.local` (or your configured `TRAEFIK_DOMAIN`) → replace the
   domain below if different
 - The sample compose app pushed as a private repo:
@@ -31,7 +31,7 @@ deploying Ephemeral (backend + Traefik) against a GitHub App installation.
    - runs
      `docker compose -p ephemeral-pr-{n}-{sanitized-repo} -f <file> up -d --build`,
    - recreates the container labelled `ephemeral.web=true` with per-PR
-     Traefik labels on the `ephemeral` network (`attach_traefik`), keeping
+     Traefik labels on the `ephemeral-proxy` network (`attach_traefik`), keeping
      its original networks (so `db` DNS keeps resolving), Cmd, entrypoint,
      volumes, working dir and user,
    - sets `stack=true` on the `PreviewEnvironment` record,
@@ -49,7 +49,7 @@ docker compose -p $PROJECT ps
 docker inspect $PROJECT-web-1 \
   --format '{{json .Config.Labels}}' | jq
 
-# web is attached to both the shared ephemeral network and the project net
+# web is attached to both the shared ephemeral-proxy network and the project net
 docker inspect $PROJECT-web-1 --format '{{json .NetworkSettings.Networks}}' | jq 'keys'
 ```
 
@@ -95,8 +95,9 @@ docker volume ls --format '{{.Name}}' | grep "$PROJECT"
 docker network ls --format '{{.Name}}' | grep "ephemeral_pr" # compose nets removed
 ```
 
-The shared `ephemeral` network itself must still exist (other previews /
-Traefik depend on it).
+The shared `ephemeral-proxy` network itself must still exist (other previews /
+Traefik depend on it). The web container must never be attached to
+`ephemeral-control` — that network is for the backend and Postgres only.
 
 ## Regression guard: single-Dockerfile apps
 

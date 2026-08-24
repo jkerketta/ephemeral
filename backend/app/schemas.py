@@ -10,6 +10,7 @@ class HealthResponse(BaseModel):
 
     status: str
     version: str
+    webhook: str = "configured"
 
 
 class WebhookPayload(BaseModel):

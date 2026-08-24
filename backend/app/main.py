@@ -1,5 +1,6 @@
 """Ephemeral - PR sandbox orchestrator."""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
@@ -13,6 +14,11 @@ from app.routers import health, webhook
 from app.services.docker import DockerService, shutdown_docker_executor
 
 logger = logging.getLogger(__name__)
+
+# How long shutdown waits for in-flight builds before cancelling them.
+# Compose teardown of a cancelled build is best-effort either way, so a
+# bounded drain beats hanging SIGTERM forever.
+SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 60.0
 
 
 @asynccontextmanager
@@ -38,6 +44,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.warning("Stale image sweep failed at startup", exc_info=True)
 
     yield
+
+    # Drain in-flight background builds before tearing down the engine:
+    # disposing under live sessions orphans half-built stacks and loses
+    # commit statuses/comments. Done-but-unreaped tasks (their loop may
+    # be gone) are skipped — only live work needs draining.
+    background = {t for t in webhook._background_tasks if not t.done()}
+    if background:
+        logger.info(
+            "Shutdown: waiting up to %.0fs for %d in-flight webhook "
+            "task(s)",
+            SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+            len(background),
+        )
+        _done, pending = await asyncio.wait(
+            background, timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     await engine.dispose()
     shutdown_docker_executor()

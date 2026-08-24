@@ -6,16 +6,17 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 
 ## Build & test
 
-- Tests: `cd backend && ../.venv-task/bin/python -m pytest --cov=app --cov-report=term-missing -q` (coverage gate: ≥90% total; currently 95%). The repo ships no lint/typecheck config.
+- Tests: `cd backend && ../.venv-task/bin/python -m pytest --cov=app --cov-report=term-missing -q` (coverage gate: ≥95% total; currently 95%). The repo ships no lint/typecheck config.
 - The checked-in `.venv` is incomplete (no `bin/`); create `.venv-task` via `python3 -m venv .venv-task && .venv-task/bin/pip install -r backend/requirements.txt`.
-- Compose changes are validated with `docker compose config -q` from the repo root.
+- Compose changes are validated with `docker compose config -q` from the repo root; shell changes with `bash -n` + `shellcheck`.
+- Shell scripts (install.sh, smoke-check.sh) have no automated tests — verify with stub binaries on PATH plus a functional run before relying on them.
 
 ## Sharp edges
 
 - `conftest.py` autouse fixture provides a session-scoped real RSA PEM and resets `app.readiness`; tests that hit `/webhook` depend on it. `readiness.reset_validation()` must be called after mutating GitHub env vars.
 - Module-level singletons carry cross-test state: `webhook._background_tasks`, `webhook._seen_deliveries` (replay cache), and the docker `ThreadPoolExecutor` (lifespan shutdown swaps in a fresh pool). Clean them in fixtures or later tests fail with closed-loop/shutdown-pool errors.
 - Webhook contract: PR events return **202 + background task** (tracked set, drained on lifespan shutdown); installation/unknown events stay synchronous 200.
-- Three audit findings are deliberately BLOCKED by captain decision — do not implement: fail-closed webhook-secret crash behavior (503-not-configured was chosen instead), preview network topology redesign (`NETWORK_NAME="ephemeral"` stays), and the `ephemeral.harden=false` opt-out policy. See firstmate data/ephemeral-{retro,security}-audit reports.
+- Security posture (captain decisions implemented 2026-08-23): blank webhook secret fails closed end-to-end (`Settings.secret_configured`, readiness gate, installer/CLI refusal); network names are contractual — `NETWORK_NAME="ephemeral-proxy"` must match the explicit `name:` in docker-compose.yml and Traefik's provider filter, `ephemeral-control` is backend+DB only and previews are stripped from it in `attach_traefik`; harden opt-out (`ephemeral.harden=false`) and compose privilege bypass are gated on server allowlists (`EPHEMERAL_HARDEN_OPTOUT_REPOS`, `EPHEMERAL_COMPOSE_TRUSTED_REPOS`) and fail closed for unknown repos. Repo-contract tests live in test_network_topology.py / test_backend_image.py.
 
 ## Maintaining this file
 

@@ -604,8 +604,9 @@ class DockerService:
             stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower()
             != "false"
         )
-        repo_allowlisted = bool(repo_full_name) and (
-            repo_full_name.strip().lower()  # type: ignore[union-attr]
+        repo_allowlisted = bool(
+            repo_full_name
+            and repo_full_name.strip().lower()
             in self._settings.harden_optout_repos_set
         )
         harden = True

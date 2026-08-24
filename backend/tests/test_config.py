@@ -57,3 +57,44 @@ class TestSettings:
             github_webhook_secret="   ",
         )
         assert settings.secret_configured is False
+
+
+class TestRepoAllowlists:
+    """CRITICAL-2 proportionate fix: server-side allowlists."""
+
+    def test_allowlist_settings_default_empty(self) -> None:
+        settings = Settings(database_url="sqlite+aiosqlite:///test.db")
+        assert settings.harden_optout_repos == ""
+        assert settings.compose_trusted_repos == ""
+        assert settings.harden_optout_repos_set == frozenset()
+        assert settings.compose_trusted_repos_set == frozenset()
+
+    def test_hardening_optout_loaded_from_prefixed_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(
+            "EPHEMERAL_HARDEN_OPTOUT_REPOS", "owner/trusted-repo"
+        )
+        settings = Settings(database_url="sqlite+aiosqlite:///test.db")
+        assert settings.harden_optout_repos_set == {"owner/trusted-repo"}
+
+    def test_compose_trusted_loaded_from_prefixed_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(
+            "EPHEMERAL_COMPOSE_TRUSTED_REPOS",
+            "owner/one, owner/two ,owner/three",
+        )
+        settings = Settings(database_url="sqlite+aiosqlite:///test.db")
+        assert settings.compose_trusted_repos_set == {
+            "owner/one",
+            "owner/two",
+            "owner/three",
+        }
+
+    def test_repo_lists_ignore_blanks(self) -> None:
+        settings = Settings(
+            database_url="sqlite+aiosqlite:///test.db",
+            harden_optout_repos="owner/a,, owner/b",
+        )
+        assert settings.harden_optout_repos_set == {"owner/a", "owner/b"}

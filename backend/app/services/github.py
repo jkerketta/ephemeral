@@ -13,6 +13,7 @@ import logging
 import re
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -467,7 +468,14 @@ class GitHubService:
                         await docker_service._ensure_network()
 
                         container_ids: list[str] = await loop.run_in_executor(
-                            get_docker_executor(), docker_service.compose_up, project, clone_dir, compose_file
+                            get_docker_executor(),
+                            partial(
+                                docker_service.compose_up,
+                                project,
+                                clone_dir,
+                                compose_file,
+                                repo_full_name=full_repo,
+                            ),
                         )
                         logger.info(
                             "Compose stack up for pr=%d (%d containers)",
@@ -476,10 +484,13 @@ class GitHubService:
                         )
                         preview_url = await loop.run_in_executor(
                             get_docker_executor(),
-                            docker_service.attach_traefik,
-                            container_ids,
-                            pr_number,
-                            scope,
+                            partial(
+                                docker_service.attach_traefik,
+                                container_ids,
+                                pr_number,
+                                scope,
+                                repo_full_name=full_repo,
+                            ),
                         )
                         container_id = None
                         image_tag = None

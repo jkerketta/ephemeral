@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -176,6 +177,281 @@ class TestComposeUp:
         ):
             with pytest.raises(DockerServiceError, match="compose ps failed"):
                 service.compose_up("ephemeral-pr-7", tmp_path)
+
+
+def _write_compose(tmp_path: Path, body: str) -> Path:
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(body)
+    return compose_file
+
+
+class TestComposePrivilegeFilter:
+    """CRITICAL-2: PR-supplied compose must not grant host privileges.
+
+    The filter runs before `docker compose up`; violations reject the
+    preview with a clear error. Repos on the server-side trusted
+    allowlist (EPHEMERAL_COMPOSE_TRUSTED_REPOS) bypass the filter.
+    """
+
+    def _up(self, settings: Settings, tmp_path: Path, body: str) -> None:
+        service = DockerService(settings=settings)
+        compose_file = _write_compose(tmp_path, body)
+        with patch(
+            "app.services.docker.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=b"c1\n", stderr=b""),
+        ) as m:
+            service.compose_up(
+                "proj",
+                tmp_path,
+                compose_file,
+                repo_full_name="attacker/repo",
+            )
+            assert m.call_count == 2  # filter passed → up + ps ran
+
+    def test_clean_compose_is_allowed(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        self._up(
+            settings,
+            tmp_path,
+            """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+""",
+        )
+
+    def test_rejects_docker_socket_short_mount(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+""",
+            )
+
+    def test_rejects_docker_socket_long_mount(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  helper:
+    image: alpine
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+""",
+            )
+
+    def test_rejects_privileged(self, settings: Settings, tmp_path: Path) -> None:
+        with pytest.raises(DockerServiceError, match="privileged"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    privileged: true
+""",
+            )
+
+    def test_rejects_host_pid_mode(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="pid"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    pid: host
+""",
+            )
+
+    def test_rejects_numeric_pid_mode(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="pid"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    pid: 42
+""",
+            )
+
+    def test_allows_private_pid_mode(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        self._up(
+            settings,
+            tmp_path,
+            """
+services:
+  web:
+    image: alpine
+    pid: private
+""",
+        )
+
+    def test_rejects_host_network_mode(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="network_mode"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    network_mode: host
+""",
+            )
+
+    def test_rejects_root_bind_short_form(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host root|/"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    volumes: ["/:/host"]
+""",
+            )
+
+    def test_rejects_root_bind_long_form(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host root|/"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    volumes:
+      - type: bind
+        source: /
+        target: /host
+""",
+            )
+
+    def test_trusted_repo_bypasses_filter(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        settings.compose_trusted_repos = "owner/trusted"
+        service = DockerService(settings=settings)
+        compose_file = _write_compose(
+            tmp_path,
+            """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+""",
+        )
+        with patch(
+            "app.services.docker.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=b"c1\n", stderr=b""),
+        ):
+            service.compose_up(
+                "proj",
+                tmp_path,
+                compose_file,
+                repo_full_name="owner/trusted",
+            )
+
+    def test_unknown_repo_is_never_trusted(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """Fail closed: no repo identity means the filter applies."""
+        settings.compose_trusted_repos = "owner/trusted"
+        service = DockerService(settings=settings)
+        compose_file = _write_compose(
+            tmp_path,
+            """
+services:
+  helper:
+    image: alpine
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+""",
+        )
+        with pytest.raises(DockerServiceError):
+            service.compose_up("proj", tmp_path, compose_file)
+
+    def test_invalid_yaml_is_rejected(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        service = DockerService(settings=settings)
+        compose_file = _write_compose(tmp_path, "services: [unclosed")
+        with pytest.raises(DockerServiceError, match="parse"):
+            service.compose_up(
+                "proj",
+                tmp_path,
+                compose_file,
+                repo_full_name="a/b",
+            )
+
+    def test_named_volumes_and_non_bind_long_form_are_ignored(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """Named volumes never touch the host; long-form volume-type
+        entries with sock-looking names are not host binds."""
+        self._up(
+            settings,
+            tmp_path,
+            """
+services:
+  web:
+    image: alpine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - type: volume
+        source: /var/run/docker.sock
+        target: /socks
+""",
+        )
+
+    def test_rejects_socket_mounted_via_destination_only(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A bind whose target is the socket path grants daemon access
+        even when the source is an odd path."""
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    image: alpine
+    volumes: ["/weird/place/docker.sock:/var/run/docker.sock"]
+""",
+            )
 
 
 class TestComposeDown:
@@ -465,6 +741,9 @@ class TestAttachTraefik:
     def test_preserves_cmd_entrypoint_workdir_user_and_volumes(
         self, settings: Settings
     ) -> None:
+        """Named volumes survive the recreate; bind mounts never do — a
+        PR-declared bind can point anywhere on the host filesystem, so
+        they are stripped unconditionally (CRITICAL-2)."""
         settings.traefik_domain = "ephemeral.local"
         settings.default_port = 3000
 
@@ -509,7 +788,6 @@ class TestAttachTraefik:
         assert run_kwargs["working_dir"] == "/srv/app"
         assert run_kwargs["volumes"] == {
             "proj_data": {"bind": "/data", "mode": "rw"},
-            "/host/logs": {"bind": "/logs", "mode": "ro"},
         }
 
     def test_detects_port_from_exposed_ports(self, settings: Settings) -> None:
@@ -566,38 +844,53 @@ class TestAttachTraefik:
     def test_harden_label_false_skips_read_only_hardening(
         self, settings: Settings
     ) -> None:
+        """DEPRECATED path kept for the allowlisted case: see
+        TestServerSideHardenAllowlist for the enforced policy."""
         settings.traefik_domain = "ephemeral.local"
         settings.default_port = 3000
+        settings.harden_optout_repos = "owner/repo"
 
-        hardened = _make_container(
-            "hardened-id", labels={"ephemeral.web": "true"}
-        )
         relaxed = _make_container(
             "relaxed-id",
             labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
             user="node",
         )
 
-        for web in (hardened, relaxed):
-            mock_client = MagicMock()
-            mock_client.containers.get.side_effect = [web]
-            mock_client.containers.run.return_value = MagicMock()
-            service = DockerService(settings=settings)
-            service._client = mock_client
-            service.attach_traefik(["x"], 7)
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [relaxed]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        service.attach_traefik(
+            ["x"], 7, repo_full_name="owner/repo"
+        )
 
-            if web is hardened:
-                kwargs = mock_client.containers.run.call_args.kwargs
-                assert kwargs["read_only"] is True
-                assert kwargs["user"] == "1000:1000"
-                assert kwargs["pids_limit"] == 100
-                assert kwargs["tmpfs"] == {"/tmp": "size=64m"}
-            else:
-                kwargs = mock_client.containers.run.call_args.kwargs
-                assert "read_only" not in kwargs
-                assert "pids_limit" not in kwargs
-                assert "tmpfs" not in kwargs
-                assert kwargs["user"] == "node"  # original User preserved
+        kwargs = mock_client.containers.run.call_args.kwargs
+        assert "read_only" not in kwargs
+        assert "pids_limit" not in kwargs
+        assert "tmpfs" not in kwargs
+        assert kwargs["user"] == "node"  # original User preserved
+
+    def test_hardened_default_when_no_label(self, settings: Settings) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+
+        hardened = _make_container(
+            "hardened-id", labels={"ephemeral.web": "true"}
+        )
+
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [hardened]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        service.attach_traefik(["x"], 7)
+
+        kwargs = mock_client.containers.run.call_args.kwargs
+        assert kwargs["read_only"] is True
+        assert kwargs["user"] == "1000:1000"
+        assert kwargs["pids_limit"] == 100
+        assert kwargs["tmpfs"] == {"/tmp": "size=64m"}
 
     def test_raises_when_no_web_labeled_container(
         self, settings: Settings
@@ -665,6 +958,121 @@ class TestAttachTraefik:
 
         assert url == "https://pr-3.ephemeral.local"
         web_container.remove.assert_called_once_with(force=True)
+
+
+class TestServerSideHardenAllowlist:
+    """CRITICAL-2: `ephemeral.harden=false` is honored ONLY for repos on
+    the server-side EPHEMERAL_HARDEN_OPTOUT_REPOS allowlist — the label
+    alone (settable by any PR author) no longer relaxes hardening."""
+
+    def _attach(
+        self,
+        settings: Settings,
+        *,
+        labels: dict,
+        repo_full_name: str | None,
+    ) -> dict:
+        settings.traefik_domain = "ephemeral.local"
+        settings.default_port = 3000
+        web = _make_container("web-id", labels=labels, user="node")
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        kwargs = (
+            {"repo_full_name": repo_full_name} if repo_full_name else {}
+        )
+        service.attach_traefik(["web-id"], 7, **kwargs)
+        return mock_client.containers.run.call_args.kwargs
+
+    def test_label_ignored_for_non_allowlisted_repo(
+        self, settings: Settings
+    ) -> None:
+        kwargs = self._attach(
+            settings,
+            labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
+            repo_full_name="attacker/repo",
+        )
+        assert kwargs["read_only"] is True
+        assert kwargs["pids_limit"] == 100
+        assert kwargs["tmpfs"] == {"/tmp": "size=64m"}
+
+    def test_label_honored_for_allowlisted_repo(
+        self, settings: Settings
+    ) -> None:
+        settings.harden_optout_repos = "owner/trusted, other/repo"
+        kwargs = self._attach(
+            settings,
+            labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
+            repo_full_name="owner/trusted",
+        )
+        assert "read_only" not in kwargs
+        assert "pids_limit" not in kwargs
+        assert kwargs["user"] == "node"
+
+    def test_missing_repo_identity_fails_closed(
+        self, settings: Settings
+    ) -> None:
+        settings.harden_optout_repos = "*"
+        kwargs = self._attach(
+            settings,
+            labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
+            repo_full_name=None,
+        )
+        assert kwargs["read_only"] is True
+
+    def test_cap_drop_and_no_new_privileges_survive_optout(
+        self, settings: Settings
+    ) -> None:
+        """Even allowlisted opt-outs keep the security baseline."""
+        settings.harden_optout_repos = "owner/trusted"
+        kwargs = self._attach(
+            settings,
+            labels={"ephemeral.web": "true", "ephemeral.harden": "false"},
+            repo_full_name="owner/trusted",
+        )
+        assert kwargs["cap_drop"] == ["ALL"]
+        assert kwargs["security_opt"] == ["no-new-privileges:true"]
+
+    def test_bind_mounts_stripped_even_when_allowlisted(
+        self, settings: Settings
+    ) -> None:
+        settings.traefik_domain = "ephemeral.local"
+        web = _make_container(
+            "web-id",
+            labels={
+                "ephemeral.web": "true",
+                "ephemeral.harden": "false",
+            },
+            user="node",
+            mounts=[
+                {
+                    "Type": "bind",
+                    "Source": "/:/host",
+                    "Destination": "/host",
+                    "Mode": "",
+                    "RW": True,
+                },
+                {
+                    "Type": "volume",
+                    "Name": "keepme",
+                    "Destination": "/data",
+                    "Mode": "",
+                    "RW": True,
+                },
+            ],
+        )
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        service.attach_traefik(
+            ["web-id"], 7, repo_full_name="owner/trusted"
+        )
+        volumes = mock_client.containers.run.call_args.kwargs["volumes"]
+        assert volumes == {"keepme": {"bind": "/data", "mode": "rw"}}
 
 
 CLONE_DIR = Path("/tmp/ephemeral-test-clone")
@@ -747,13 +1155,18 @@ class TestCreatePreviewStackPath:
             "https://github.com/owner/repo.git", "feature/x", "sha1", ANY
         )
         mock_docker.get_compose_file.assert_called_once_with(CLONE_DIR)
-        # Repo-scoped compose project (PR numbers collide across repos).
+        # Repo-scoped compose project (PR numbers collide across repos);
+        # the owning repo rides along for the privilege filter and the
+        # harden opt-out allowlist.
         mock_docker.compose_up.assert_called_once_with(
-            STACK_PROJECT, CLONE_DIR, COMPOSE_FILE_PATH
+            STACK_PROJECT,
+            CLONE_DIR,
+            COMPOSE_FILE_PATH,
+            repo_full_name="owner/repo",
         )
         mock_docker._ensure_network.assert_awaited_once()
         mock_docker.attach_traefik.assert_called_once_with(
-            ["c1", "c2"], 42, "ownerrepo"
+            ["c1", "c2"], 42, "ownerrepo", repo_full_name="owner/repo"
         )
         mock_docker.build_image.assert_not_called()
         mock_docker.start_container.assert_not_called()
@@ -867,7 +1280,10 @@ class TestCreatePreviewStackPath:
         offloaded: list[str] = []
 
         def spying_run_in_executor(executor, fn, *args):  # type: ignore[no-untyped-def]
-            offloaded.append(getattr(fn, "__name__", str(fn)))
+            # run_in_executor receives functools.partial wrappers now;
+            # unwrap them so the offload assertion sees the real name.
+            target = fn.func if isinstance(fn, partial) else fn
+            offloaded.append(getattr(target, "__name__", str(target)))
             return real_run_in_executor(executor, fn, *args)
 
         fake_loop = SimpleNamespace(run_in_executor=spying_run_in_executor)

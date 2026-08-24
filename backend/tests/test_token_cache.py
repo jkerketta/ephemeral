@@ -58,8 +58,8 @@ class TestTokenExpiryFromIssuance:
     async def test_expiry_is_55_minutes_from_issuance(
         self, service: GitHubService
     ) -> None:
-        """The response has no usable expires_in/expires_at: derive expiry
-        from issuance (55 min) instead of trusting a response field."""
+        """Expiry is derived from issuance time (+55 min), not from
+        parsing the response's expiry fields."""
         client_cls, client = _mock_client_cls()
         response = MagicMock()
         response.status_code = 201

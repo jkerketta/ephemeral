@@ -36,7 +36,11 @@ _github_service: GitHubService | None = None
 _background_tasks: set[asyncio.Task[None]] = set()
 
 # Replay protection: recently seen X-GitHub-Delivery IDs per repo.
-# Bounded LRU (oldest evicted past the cap) with a 24h freshness window.
+# Bounded FIFO cache — oldest *registered* entry is evicted past the
+# cap; duplicates never re-insert, so recency never needs refreshing.
+# IDs are registered when accepted (before processing completes): a
+# crash mid-build means an operator redelivery of that ID gets 409 —
+# the standard replay-cache trade-off.
 _DELIVERY_CAP = 1000
 _DELIVERY_TTL_SECONDS = 24 * 3600
 _seen_deliveries: "OrderedDict[tuple[str | None, str], float]" = OrderedDict()
@@ -90,7 +94,10 @@ async def register_delivery(repo: str | None, delivery_id: str) -> bool:
     now = time.time()
     key = (repo, delivery_id)
     async with _delivery_guard:
-        # Prune expired entries first so TTL beats LRU recency.
+        # Prune expired entries first. Entries are inserted in arrival
+        # order, so the scan stops at the first fresh entry; a rare
+        # interleaving can leave one expired entry behind its neighbours,
+        # which only *tightens* retention (safe direction).
         for cached_key, seen_at in list(_seen_deliveries.items()):
             if now - seen_at > _DELIVERY_TTL_SECONDS:
                 del _seen_deliveries[cached_key]
@@ -189,7 +196,15 @@ def parse_webhook_event(
 
 
 async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
-    """Handle pull_request webhook events."""
+    """Handle pull_request webhook events.
+
+    Capacity note: each accepted delivery holds one DB session for the
+    duration of its build (the session is created here and handed to
+    DockerService). Builds serialize through the 2-worker docker
+    executor, but sessions are held while waiting, so very large
+    simultaneous bursts of *distinct* PRs can approach the SQLAlchemy
+    pool limit — a documented capacity bound, not a leak.
+    """
     logger.info(
         "PR event: action=%s repo=%s pr=%s",
         event.action,

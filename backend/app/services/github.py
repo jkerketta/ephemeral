@@ -26,9 +26,11 @@ logger = logging.getLogger(__name__)
 # SHA-256 hex digests: exactly 64 lowercase hex chars.
 _HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
-# GitHub mints installation tokens valid for 1 hour but does not return a
-# machine-readable ``expires_in``/``expires_at`` we can trust for refresh
-# math, so expiry is derived from issuance time with a safety margin.
+# GitHub mints installation tokens valid for 1 hour and returns an
+# ``expires_at`` ISO timestamp. We deliberately derive the cache
+# lifetime from issuance time (55 minutes) instead of parsing response
+# timestamps: it is immune to response-shape surprises and folds a
+# safety margin into one constant.
 INSTALLATION_TOKEN_TTL_SECONDS = 55 * 60
 
 _preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
@@ -113,9 +115,9 @@ class GitHubService:
     async def get_installation_token(self, installation_id: int) -> str:
         """Exchange JWT for an installation access token.
 
-        Tokens are cached and reused until near expiry. GitHub's
-        installation-token response carries no reliable expiry field, so
-        the cache lifetime is computed from issuance (55 minutes).
+        Tokens are cached and reused until near expiry; the cache
+        lifetime is computed from issuance (55 minutes) rather than
+        parsing the response's ``expires_at`` field.
         """
         now = time.time()
         cached = self._installation_tokens.get(installation_id)

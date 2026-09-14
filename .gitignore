@@ -4,3 +4,4 @@ backend/.coverage
 .env
 # local task venvs
 .venv-task/
+*.pem

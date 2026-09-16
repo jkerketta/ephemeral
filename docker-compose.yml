@@ -1,6 +1,9 @@
 services:
   traefik:
-    image: traefik:v3.5.4
+    image: traefik:v3.7.13
+    # v3.7.13's arm64 manifest is mislabeled (amd64 binary inside), so pin
+    # the platform explicitly; Rosetta emulation is negligible for a router.
+    platform: linux/amd64
     container_name: traefik
     restart: unless-stopped
     security_opt:

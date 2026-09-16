@@ -546,6 +546,134 @@ services:
 """,
             )
 
+    # --- HIGH-2 regression probes (adversarial review 2026-09-16) -------
+
+    def test_rejects_raw_device_in_sidecar(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="devices"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    devices: ["/dev/sda:/dev/sda"]
+""",
+            )
+
+    def test_rejects_cap_add_sys_admin(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="cap_add"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    cap_add: [SYS_ADMIN]
+""",
+            )
+
+    def test_rejects_cgroup_host(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="cgroup"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    cgroup: host
+""",
+            )
+
+    def test_rejects_userns_mode_host(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="userns_mode"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    userns_mode: host
+""",
+            )
+
+    def test_rejects_non_web_root_ssh_bind(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host path|/root/.ssh"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    volumes: ["/root/.ssh:/steal:ro"]
+""",
+            )
+
+    def test_rejects_non_web_etc_shadow_bind(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="host path|/etc/shadow"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  sidecar:
+    image: alpine
+    volumes: ["/etc/shadow:/shadow:ro"]
+""",
+            )
+
+    def test_still_rejects_control_socket_in_sidecar(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DockerServiceError, match="docker.sock"):
+            self._up(
+                settings,
+                tmp_path,
+                """
+services:
+  web:
+    build: .
+    labels: ["ephemeral.web=true"]
+  db:
+    image: alpine
+    volumes: ["/var/run/docker.sock:/s"]
+""",
+            )
+
 
 class TestComposeDown:
     """Tests for compose_down."""

@@ -51,7 +51,11 @@ services:
       - ephemeral-control
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.ephemeral.rule=Host(`${TRAEFIK_DOMAIN:-ephemeral.local}`)"
+      # Webhook deliveries arrive with the tunnel's hostname in the Host
+      # header, not TRAEFIK_DOMAIN, so the router must match both. The
+      # fallback host never matches anything, keeping the rule valid when
+      # EPHEMERAL_TUNNEL_HOST is unset.
+      - "traefik.http.routers.ephemeral.rule=Host(`${TRAEFIK_DOMAIN:-ephemeral.local}`) || Host(`${EPHEMERAL_TUNNEL_HOST:-invalid.invalid}`)"
       - "traefik.http.routers.ephemeral.entrypoints=web"
       - "traefik.http.services.ephemeral.loadbalancer.server.port=8000"
 

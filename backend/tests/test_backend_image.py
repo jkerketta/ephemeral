@@ -49,6 +49,40 @@ class TestBackendImageTools:
         assert "docker-compose" in dockerfile
 
 
+class TestBackendImageDigestPinning:
+    """MED-1: binaries are integrity-verified before install.
+
+    The backend image holds a read-write docker.sock, so a MITM'd
+    download of the CLI/compose binaries means host root. Both downloads
+    must be sha256-verified at build time.
+    """
+
+    def test_cli_tgz_digests_are_pinned(self, dockerfile: str) -> None:
+        """Both arch digests are hardcoded ARGs."""
+        assert "DOCKER_CLI_TGZ_SHA256_X86_64=" in dockerfile
+        assert "DOCKER_CLI_TGZ_SHA256_AARCH64=" in dockerfile
+        for line in dockerfile.splitlines():
+            if line.startswith("ARG DOCKER_CLI_TGZ_SHA256_"):
+                digest = line.split("=", 1)[1].strip()
+                assert len(digest) == 64, line
+                int(digest, 16)
+
+    def test_cli_tgz_is_digest_verified(self, dockerfile: str) -> None:
+        """The tgz downloads are checked with `sha256sum -c` before
+        extraction."""
+        assert "sha256sum -c digests.txt" in dockerfile
+        assert "docker-x86_64.tgz" in dockerfile
+        assert "docker-aarch64.tgz" in dockerfile
+
+    def test_compose_uses_official_sha256_asset(
+        self, dockerfile: str
+    ) -> None:
+        assert ".sha256" in dockerfile
+        assert 'sha256sum -c "docker-compose-linux-${ARCH_DIR}.sha256"' in (
+            dockerfile
+        )
+
+
 class TestStackWiring:
     def test_ephemeral_service_mounts_docker_socket(
         self, compose: dict

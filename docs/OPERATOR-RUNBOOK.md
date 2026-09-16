@@ -130,7 +130,12 @@ ngrok http 80        # note the https URL, e.g. https://xxxx.ngrok-free.app
 Expected: a public HTTPS hostname bound to local port 80.
 
 Then point the GitHub App webhook at `https://<tunnel-hostname>/webhook`
-(App settings → Webhook). If instead ngrok shows a port-in-use error: the
+(App settings → Webhook). Set `EPHEMERAL_TUNNEL_HOST=<tunnel-host>` in
+`.env` (hostname only, no backticks — a backtick breaks the Traefik rule),
+then recreate the stack: `docker compose up -d` (or `ephemeral stop &&
+ephemeral start`). Webhook deliveries arrive with the tunnel's hostname in
+the `Host` header, so without this the backend router never matches and
+every delivery 404s. If instead ngrok shows a port-in-use error: the
 stack isn't holding :80 (it binds via Docker, which doesn't conflict) — some
 other process owns it; revisit Step 0.2.
 

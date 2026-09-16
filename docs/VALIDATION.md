@@ -163,3 +163,38 @@ docker compose -f testapp/docker-compose.yml config -q   # §1.7
    hardcoded `Host(ephemeral.local)` while `ephemeral start` health-checks
    with the configured domain, breaking custom domains. Fixed by
    interpolating `${TRAEFIK_DOMAIN:-ephemeral.local}` into the router rule.
+
+### Run: 2026-09-16 — live host (macOS arm64, Docker Desktop 4.87 / Engine 29.7.2)
+
+First live-host validation run: full compose-stack flow (§4) against the
+deployed stack at `TRAEFIK_DOMAIN=127.0.0.1.sslip.io` with an ngrok tunnel,
+using the [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app)
+mirror.
+
+**Compose-flow E2E: PASS** — PR opened → webhook verified (200, signature
+checked) → stack built and up under one compose project → web container
+recreated with per-PR Traefik labels → preview URL routed and cross-service
+DNS worked (web reached Postgres over the compose network) → preview comment
+posted to the PR → `synchronize` rebuilt (teardown + fresh `up --build`, URL
+unchanged) → PR closed → `down -v` removed every container and volume, the
+`ephemeral-proxy` network survived.
+
+**Live bugs found and fixed during this pass:**
+
+1. **Backend image downloads 404'd.** Docker static-archive and compose
+   release URLs use uname-style arch names (`x86_64`/`aarch64`), not Go-style
+   `TARGETARCH` names (`amd64`/`arm64`). Fixed with an arch mapping in
+   `backend/Dockerfile`.
+2. **Traefik images failed to start on the arm64 host.** v3.6+/v3.7 arm64
+   manifests ship a failing binary; resolved by pinning `v3.7.13` with an
+   explicit `platform: linux/amd64` (also required for the Docker 29 API).
+3. **Tunnel webhook deliveries 404ed.** Webhooks arrive with the tunnel's
+   hostname in the `Host` header, which the single-host router rule never
+   matched. Fixed with the dual-hostname
+   `Host(TRAEFIK_DOMAIN) || Host(EPHEMERAL_TUNNEL_HOST)` rule on the backend
+   router (merged to main by this branch; validated live before that).
+4. **Leaked key artifacts.** Local `*.pem` private-key files are now
+   gitignored.
+
+Backend test suite on this branch: 235 passed, 95% coverage (`.venv-task`,
+`pytest --cov=app --cov-report=term-missing`).

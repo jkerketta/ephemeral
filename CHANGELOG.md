@@ -3,6 +3,45 @@
 All notable changes to Ephemeral are documented here. Versions follow the
 `APP_VERSION` reported by `GET /health`.
 
+## Unreleased — Live-validation fixes (2026-09-16)
+
+Findings from the adversarial review of the first live-host validation run
+(recorded in `docs/VALIDATION.md`).
+
+### Tunnel router merged and documented (HIGH-1)
+- The dual-hostname backend router — the fix that made the live E2E pass —
+  existed only as uncommitted drift at the deployment site. `docker-compose.yml`
+  now matches `Host(TRAEFIK_DOMAIN) || Host(EPHEMERAL_TUNNEL_HOST)`, so webhook
+  deliveries that arrive with the tunnel's hostname route to the backend on
+  every clean deploy. `EPHEMERAL_TUNNEL_HOST` is documented in
+  `.env.example`, the README tunnel section, and runbook Step 0.5 (hostname
+  only, no backticks — a backtick breaks the Traefik rule and silently drops
+  the router).
+
+### Compose privilege filter extended (HIGH-2)
+- The filter only rejected socket mounts, host-root binds, privileged mode,
+  host/numeric PIDs, and host networking — all in a way that left
+  privileged-equivalent constructs open in non-web sidecar services (which are
+  never hardened on recreate). `compose_privilege_violations` now rejects, for
+  any service of untrusted repos: any `devices` entry, any `cap_add` (deny-all,
+  documented), `cgroup: host`, `userns_mode: host`, and bind mounts of any
+  absolute host path. Seven regression tests mirror the reviewer's live probes.
+
+### Backend image download integrity (MED-1)
+- The Docker CLI tgz and compose binary were downloaded with no integrity
+  check into an image holding a read-write docker.sock. The Dockerfile now
+  pins sha256 digests for the CLI tgz (both arches — download.docker.com
+  publishes no checksum files) and verifies compose against its official
+  `.sha256` release asset, failing closed if upstream re-uploads archives
+  with changed digests.
+
+### Docs match the live record (MED-2)
+- `docs/VALIDATION.md` records the 2026-09-16 live-host run: compose-flow E2E
+  pass (open→build→route→comment→rebuild→teardown) and the four fixed live
+  bugs. `CHANGELOG.md` gains entries for the validation-fix commits; the
+  Phase-3 line about PR comments now reflects the shipped duplication
+  behavior.
+
 ## Unreleased — Security hardening
 
 Final security round implementing the recorded captain decisions from the
@@ -109,7 +148,7 @@ live, disposable preview environment, automatically.
 ### Phase 3 — Preview lifecycle hardening (merged 2026-08-23)
 - Per-(repository, PR) asyncio locks make concurrent webhook deliveries safe.
 - Rebuild-on-push: `synchronize` tears down then recreates the environment;
-  PR comment is updated in place instead of duplicated.
+  a preview comment is posted on each synchronize.
 - Commit statuses kept current across create/rebuild/teardown.
 - Startup migration guard adds the `stack` column idempotently to existing
   databases.

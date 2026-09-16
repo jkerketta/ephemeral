@@ -32,6 +32,13 @@ cloudflared tunnel --url http://localhost:80
 
 Point your GitHub App's webhook URL at `https://<your-tunnel-hostname>/webhook`.
 
+Then set `EPHEMERAL_TUNNEL_HOST` to that hostname (hostname only, no backticks)
+in `.env` and recreate the stack (`docker compose up -d` or `ephemeral stop
+&& ephemeral start`). The backend router matches both `TRAEFIK_DOMAIN` and the
+tunnel hostname, so webhook deliveries that arrive with the tunnel's `Host`
+header route to the backend instead of 404ing. Leave it unset when running
+without a tunnel.
+
 ## CLI
 
 | Command | Description |

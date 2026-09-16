@@ -241,10 +241,13 @@ def _short_mount_parts(entry: str) -> tuple[str, str] | None:
 def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
     """Return human-readable violations of the preview privilege policy.
 
-    Rejects, per service: docker.sock mounts, privileged mode, host or
-    numeric PID namespaces, host networking, and bind-mounts of the host
-    root. Everything a PR's compose declares otherwise stays allowed —
-    the recreated web container is hardened separately.
+    Rejects, per service: docker.sock mounts, host-root (or any absolute
+    host-path) bind mounts, privileged mode, host or numeric PID
+    namespaces, host networking, any ``devices`` entry, any ``cap_add``,
+    ``cgroup: host``, and ``userns_mode: host``. The checks apply to
+    every service (web and sidecar alike): hardening on recreate touches
+    only the web container, so sidecars must be filtered too. Everything
+    a PR's compose declares otherwise stays allowed.
     """
     violations: list[str] = []
     services = document.get("services") or {}
@@ -265,6 +268,31 @@ def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
         network_mode = service.get("network_mode")
         if network_mode is not None and str(network_mode).lower() == "host":
             violations.append(f"{where}: network_mode: host")
+
+        devices = service.get("devices") or []
+        if devices:
+            violations.append(
+                f"{where}: devices: {devices} (no device access is allowed)"
+            )
+
+        cap_add = service.get("cap_add") or []
+        if cap_add:
+            # Simple deny-all: any added capability is privileged-
+            # equivalent on the host daemon (SYS_ADMIN is the classic
+            # escape hatch), and allowlisting "safe" caps is a losing
+            # game. Documented as deny-all.
+            violations.append(
+                f"{where}: cap_add: {cap_add} (no added capabilities "
+                "are allowed)"
+            )
+
+        cgroup = service.get("cgroup")
+        if cgroup is not None and str(cgroup).strip().lower() == "host":
+            violations.append(f"{where}: cgroup: host")
+
+        userns_mode = service.get("userns_mode")
+        if userns_mode is not None and str(userns_mode).lower() == "host":
+            violations.append(f"{where}: userns_mode: host")
 
         volumes = service.get("volumes") or []
         for entry in volumes:
@@ -292,6 +320,15 @@ def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
             ).startswith("/.."):
                 violations.append(
                     f"{where}: bind-mounts the host root ({entry})"
+                )
+            elif _normalized(source).startswith("/"):
+                # Any other absolute host-path bind: only the web
+                # container gets its mounts stripped on recreate, so a
+                # sidecar with e.g. /etc/shadow mounted keeps the host
+                # file for the stack's lifetime. Reject for all services.
+                violations.append(
+                    f"{where}: bind-mounts a host path ({entry}); "
+                    "host-path binds are not allowed"
                 )
     return violations
 
@@ -378,9 +415,10 @@ class DockerService:
             detail = "; ".join(violations)
             raise DockerServiceError(
                 "Compose file rejected by the preview privilege policy "
-                f"({detail}). PR-supplied stacks may not mount the Docker "
-                "socket or host root, run privileged, use host PIDs or "
-                "host networking."
+                f"({detail}). PR-supplied stacks may not mount host "
+                "paths or the Docker socket, run privileged, add "
+                "capabilities or devices, use host PIDs, cgroups, user "
+                "namespaces or networking, or bind-mount the host root."
             )
 
     def has_compose(self, repo_path: Path) -> bool:

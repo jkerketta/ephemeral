@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import posixpath
 import re
 import subprocess
@@ -20,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import docker
-import git
 import yaml
 from docker.errors import DockerException, NotFound
 from sqlalchemy import select
@@ -194,6 +194,52 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9;?]*[A-Za-z]"  # CSI sequences
     r"|\x1b\][^\x07]*\x07"  # OSC sequences (window title etc.)
 )
+
+
+# --- Minimal subprocess environment (S1) ------------------------------------
+
+# Compose interpolates ``${VAR}`` from its own process environment, so
+# every docker/git subprocess gets an explicit, minimal env instead of
+# inheriting the backend's (GITHUB_WEBHOOK_SECRET, DATABASE_URL, ...).
+# HOME points at a dedicated empty dir so the backend user's ~/.docker
+# and ~/.gitconfig are never consulted.
+_SUBPROCESS_HOME = "/tmp/ephemeral-home"
+_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "DOCKER_HOST",
+        "DOCKER_BUILDKIT",
+        "COMPOSE_BAKE",
+        "GIT_TERMINAL_PROMPT",
+    }
+)
+GIT_TIMEOUT = 300
+_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
+
+
+def _subprocess_env(settings: Settings) -> dict[str, str]:
+    """Return the complete environment for compose/git subprocesses.
+
+    Only the keys in ``SUBPROCESS_ENV_KEYS``; nothing from the backend's
+    own environment leaks through except ``PATH``.
+    """
+    home = Path(_SUBPROCESS_HOME)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return {
+        "PATH": os.environ.get("PATH") or _DEFAULT_PATH,
+        "HOME": str(home),
+        "DOCKER_HOST": settings.docker_host,
+        "DOCKER_BUILDKIT": "1",
+        "COMPOSE_BAKE": "false",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def _redact_url_credentials(text: str) -> str:
+    """Mask ``user:token@`` userinfo in URLs echoed by git errors."""
+    return _URL_CREDENTIALS_RE.sub("://***@", text)
 
 
 class DockerServiceError(Exception):
@@ -452,6 +498,7 @@ class DockerService:
                 compose_file, repo_full_name
             )
 
+        env = _subprocess_env(self._settings)
         cmd_base = ["docker", "compose", "-p", project]
         if compose_file is not None:
             cmd_base += ["-f", str(compose_file)]
@@ -463,6 +510,7 @@ class DockerService:
                 check=True,
                 capture_output=True,
                 timeout=COMPOSE_TIMEOUT,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
@@ -483,6 +531,7 @@ class DockerService:
                 check=True,
                 capture_output=True,
                 timeout=60,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
@@ -508,7 +557,10 @@ class DockerService:
         project: str,
         compose_file: Path | None = None,
     ) -> None:
-        """Tear down a Compose stack including volumes. Runs in thread pool.
+        """Tear down a Compose stack. Runs in thread pool.
+
+        Removes the stack's volumes, its locally built images (no image
+        leak per synchronize) and orphaned containers.
 
         When ``compose_file`` is given it is passed explicitly via ``-f``;
         otherwise Compose falls back to the project metadata stored on the
@@ -517,15 +569,20 @@ class DockerService:
         down_cmd = ["docker", "compose", "-p", project]
         if compose_file is not None:
             down_cmd += ["-f", str(compose_file)]
-        down_cmd += ["down", "-v"]
+        down_cmd += ["down", "-v", "--rmi", "local", "--remove-orphans"]
         try:
             subprocess.run(
                 down_cmd,
                 check=True,
                 capture_output=True,
                 timeout=COMPOSE_TIMEOUT,
+                env=_subprocess_env(self._settings),
             )
-            logger.info("Compose project '%s' torn down with volumes", project)
+            logger.info(
+                "Compose project '%s' torn down with volumes and local "
+                "images",
+                project,
+            )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
                 f"docker compose down for project '{project}' timed out"
@@ -736,25 +793,50 @@ class DockerService:
         commit_sha: str,
         dest: Path,
     ) -> Path:
-        """Clone a repo branch at a commit into dest. Runs in thread pool."""
-        try:
-            repo = git.Repo.clone_from(
-                repository,
-                str(dest),
-                branch=branch,
-                depth=1,
-            )
-        except git.exc.GitCommandError as exc:
-            raise DockerServiceError(
-                f"Failed to clone repository: {exc}"
-            ) from exc
+        """Clone a repo branch at a commit into dest. Runs in thread pool.
 
-        try:
-            repo.git.checkout(commit_sha)
-        except git.exc.GitCommandError as exc:
+        Shells out to ``git`` directly with the minimal subprocess env:
+        GitPython always merges ``os.environ`` into the child env, which
+        would hand backend secrets to git and anything it spawns.
+        """
+        if commit_sha.startswith("-") or branch.startswith("-"):
             raise DockerServiceError(
-                f"Failed to checkout commit {commit_sha}: {exc}"
-            ) from exc
+                "Refusing to clone: branch/commit must not start with '-'"
+            )
+        env = _subprocess_env(self._settings)
+        steps = (
+            (
+                "Failed to clone repository",
+                [
+                    "git", "clone", "--depth", "1", f"--branch={branch}",
+                    "--", repository, str(dest),
+                ],
+            ),
+            (
+                f"Failed to checkout commit {commit_sha}",
+                ["git", "-C", str(dest), "checkout", "--detach", commit_sha],
+            ),
+        )
+        for failure, cmd in steps:
+            try:
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    timeout=GIT_TIMEOUT,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise DockerServiceError(
+                    f"{failure}: timed out after {GIT_TIMEOUT}s"
+                ) from exc
+            except subprocess.CalledProcessError as exc:
+                detail = _redact_url_credentials(
+                    _sanitize_process_output(exc.stderr)
+                )
+                raise DockerServiceError(f"{failure}: {detail}") from exc
+            except OSError as exc:
+                raise DockerServiceError(f"{failure}: {exc}") from exc
         return dest
 
     async def clone_repo(

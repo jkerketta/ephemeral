@@ -128,28 +128,28 @@ class TestBuildImage:
         service = DockerService(settings=settings)
         service._client = mock_client
 
-        with patch("app.services.docker.git.Repo") as mock_repo_cls:
-            mock_repo = MagicMock()
-            mock_repo_cls.clone_from.return_value = mock_repo
-
+        with patch("app.services.docker.subprocess.run") as mock_run:
             result = await service.build_image(
                 "https://github.com/test/repo.git", "main", "abc123"
             )
 
             assert result == "ephemeral-preview:abc123"
-            mock_repo_cls.clone_from.assert_called_once()
+            clone_cmd = mock_run.call_args_list[0].args[0]
+            assert clone_cmd[:2] == ["git", "clone"]
 
     @pytest.mark.asyncio
     async def test_build_image_clone_failure(self, settings: Settings) -> None:
         """Should raise DockerServiceError on clone failure."""
-        import git
+        import subprocess
 
         service = DockerService(settings=settings)
 
-        with patch("app.services.docker.git.Repo") as mock_repo_cls:
-            mock_repo_cls.clone_from.side_effect = git.exc.GitCommandError(
-                "clone", "exit 128"
-            )
+        with patch(
+            "app.services.docker.subprocess.run",
+            side_effect=subprocess.CalledProcessError(
+                128, ["git", "clone"], stderr=b"fatal: not found"
+            ),
+        ):
             with pytest.raises(DockerServiceError, match="Failed to clone"):
                 await service.build_image(
                     "https://github.com/test/repo.git", "main", "abc123"
@@ -166,8 +166,7 @@ class TestBuildImage:
         service = DockerService(settings=settings)
         service._client = mock_client
 
-        with patch("app.services.docker.git.Repo") as mock_repo_cls:
-            mock_repo_cls.clone_from.return_value = MagicMock()
+        with patch("app.services.docker.subprocess.run"):
             with pytest.raises(DockerServiceError, match="Failed to build"):
                 await service.build_image(
                     "https://github.com/test/repo.git", "main", "abc123"
@@ -408,16 +407,19 @@ class TestDBMethods:
     @pytest.mark.asyncio
     async def test_build_image_checkout_failure_raises(self, settings: Settings) -> None:
         """Checkout failure should raise DockerServiceError, not just warn."""
-        import git
+        import subprocess
 
         service = DockerService(settings=settings)
 
-        with patch("app.services.docker.git.Repo") as mock_repo_cls:
-            mock_repo = MagicMock()
-            mock_repo_cls.clone_from.return_value = mock_repo
-            mock_repo.git.checkout.side_effect = git.exc.GitCommandError(
-                "checkout", "exit 128"
-            )
+        with patch(
+            "app.services.docker.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0),
+                subprocess.CalledProcessError(
+                    128, ["git", "checkout"], stderr=b"bad revision"
+                ),
+            ],
+        ):
             with pytest.raises(DockerServiceError, match="Failed to checkout"):
                 await service.build_image(
                     "https://github.com/test/repo.git", "main", "abc123"

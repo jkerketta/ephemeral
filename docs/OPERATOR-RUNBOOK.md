@@ -32,11 +32,11 @@ or your dev clone).
 |---|---|---|---|
 | P1 | Host OS | Linux (any recent distro) or macOS 13+; x86_64 or arm64 | `uname -a` |
 | P2 | Docker Engine + Compose v2 plugin | Engine ≥ 24, Compose ≥ v2.21 (`ps --format` Go templates) | `docker version --format '{{.Server.Version}}' && docker compose version` |
-| P3 | Free ports on host | 80 (Traefik web); 8080 is not published | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
+| P3 | Free ports on host | 80 (Traefik web) and 443 (websecure; must be reachable only in `acme` mode); 8080 is not published | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
 | P4 | Wildcard DNS for preview hosts | `pr-{n}-{repo}.<domain>` must resolve to the host | see DNS box below |
 | P5 | Ephemeral installed & configured | `.env` with `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `TRAEFIK_DOMAIN` set | `grep -c '^GITHUB_APP_ID=..' ~/.ephemeral/.env` → `1` |
 | P6 | GitHub App | Webhook URL pointed at your tunnel, subscribed to `pull_request`, installed on the test repos | GitHub App settings page |
-| P7 | Tunnel for public webhooks | ngrok or cloudflared running, forwarding to host port 80 | see Step 0.5 |
+| P7 | Ingress for webhooks + previews | `EPHEMERAL_INGRESS` set ([`INGRESS.md`](./INGRESS.md)): `cloudflare-tunnel` (token + public hostnames), `acme` (DNS + ports 80/443), or `local` plus any tunnel to port 80 for webhooks | see Step 0.5 |
 | P8 | Test repos | (A) any repo with only a `Dockerfile` whose app listens on `$PORT`; (B) a compose repo — use [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app), mirrored in [`testapp/`](../testapp) | repos visible to the App installation |
 
 **DNS / wildcard host entry (P4).** Pick ONE:
@@ -110,7 +110,7 @@ will fail even though every other check passes.
 ephemeral start
 ```
 
-Expected: `==> Starting the Ephemeral stack (traefik, ephemeral, db)...`,
+Expected: `==> Starting the Ephemeral stack (traefik, ephemeral, db; ingress=local)...`,
 then `✔ Ephemeral is up and healthy (http://ephemeral.local).`
 (domain = your `TRAEFIK_DOMAIN`).
 
@@ -122,12 +122,16 @@ twice before uvicorn starts) and a bad `DATABASE_URL`. Fix, then
 
 ### Step 0.5 — Tunnel up, webhook wired
 
+Follow [`INGRESS.md`](./INGRESS.md) for your `EPHEMERAL_INGRESS` mode. With
+`cloudflare-tunnel`, `ephemeral start` already runs cloudflared
+(`ephemeral logs cloudflared` shows "Registered tunnel connection"). With
+`local`, run any quick tunnel for the webhook:
+
 ```sh
-ngrok http 80        # note the https URL, e.g. https://xxxx.ngrok-free.app
-# or: cloudflared tunnel --url http://localhost:80
+cloudflared tunnel --url http://localhost:80   # or: ngrok http 80
 ```
 
-Expected: a public HTTPS hostname bound to local port 80.
+Expected: a public HTTPS hostname that reaches Traefik on port 80.
 
 Then point the GitHub App webhook at `https://<tunnel-hostname>/webhook`
 (App settings → Webhook). Set `EPHEMERAL_TUNNEL_HOST=<tunnel-host>` in
@@ -135,7 +139,7 @@ Then point the GitHub App webhook at `https://<tunnel-hostname>/webhook`
 then recreate the stack: `docker compose up -d` (or `ephemeral stop &&
 ephemeral start`). Webhook deliveries arrive with the tunnel's hostname in
 the `Host` header, so without this the backend router never matches and
-every delivery 404s. If instead ngrok shows a port-in-use error: the
+every delivery 404s. If instead a quick tunnel shows a port-in-use error: the
 stack isn't holding :80 (it binds via Docker, which doesn't conflict) — some
 other process owns it; revisit Step 0.2.
 
@@ -422,8 +426,9 @@ Expected: all base checks PASS, plus `PASS seeded-preview-routing`,
 removes its own `whoami` container afterwards).
 
 If instead `seeded-preview-routing` fails: Traefik's docker provider isn't
-picking up labels — verify `providers.docker.network=ephemeral-proxy` in
-`traefik/traefik.yml` matches the network the fake container was attached to.
+picking up labels — verify `--providers.docker.network=ephemeral-proxy` in
+the `traefik` service's `command:` (docker-compose.yml) matches the network
+the fake container was attached to.
 
 ---
 

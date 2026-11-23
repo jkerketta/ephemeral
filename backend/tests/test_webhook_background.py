@@ -180,7 +180,8 @@ class TestBackgroundSerialization:
             docker.build_image = AsyncMock(side_effect=slow_build)
             docker._ensure_network = AsyncMock()
             docker.start_container = AsyncMock(return_value="container-1")
-            docker.create_preview_record = AsyncMock()
+            docker.upsert_preview_record = AsyncMock()
+            docker._db.commit = AsyncMock()
             return docker
 
         settings = Settings(

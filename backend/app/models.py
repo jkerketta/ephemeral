@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, func
+from sqlalchemy import DateTime, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -13,6 +13,13 @@ class PreviewEnvironment(Base):
     """Tracks preview environments created for pull requests."""
 
     __tablename__ = "preview_environments"
+    # One preview per (repo, PR). The name is shared with the startup
+    # guard in database.py that adds the index to pre-existing tables.
+    __table_args__ = (
+        Index(
+            "uq_preview_repo_pr", "repository", "pr_number", unique=True
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())

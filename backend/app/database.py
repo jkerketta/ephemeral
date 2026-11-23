@@ -62,6 +62,7 @@ async def init_db(
             async with target.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
                 await conn.run_sync(_ensure_late_columns)
+                await conn.run_sync(_ensure_unique_preview_key)
             return
         except OperationalError as exc:
             if attempt >= attempts:
@@ -98,3 +99,57 @@ def _ensure_late_columns(sync_conn: Connection) -> None:
         logger.info(
             "Added missing '%s' column to preview_environments", name
         )
+
+
+UNIQUE_PREVIEW_INDEX = "uq_preview_repo_pr"
+
+# Keep the newest row per (repository, pr_number): non-NULL updated_at
+# first (Postgres sorts NULLs first under DESC, SQLite last), then the
+# newest updated_at/created_at, then id as a deterministic tie-break.
+# Window functions work on Postgres and SQLite >= 3.25.
+_DEDUPE_PREVIEWS_SQL = """
+DELETE FROM preview_environments WHERE id IN (
+    SELECT id FROM (
+        SELECT id, ROW_NUMBER() OVER (
+            PARTITION BY repository, pr_number
+            ORDER BY
+                CASE WHEN updated_at IS NULL THEN 1 ELSE 0 END,
+                updated_at DESC,
+                created_at DESC,
+                id DESC
+        ) AS rn
+        FROM preview_environments
+    ) ranked
+    WHERE rn > 1
+)
+"""
+
+
+def _ensure_unique_preview_key(sync_conn: Connection) -> None:
+    """Idempotently enforce UNIQUE (repository, pr_number) on old tables.
+
+    ``create_all`` adds the index to fresh tables only. Tables created by
+    older releases may already hold duplicate rows (there was no
+    constraint), which would make the index creation fail — so the
+    duplicates are dropped first, keeping the newest per key.
+    """
+    inspector = sa_inspect(sync_conn)
+    if "preview_environments" not in inspector.get_table_names():
+        return  # model not registered on this metadata; nothing to guard
+    indexes = {ix["name"] for ix in inspector.get_indexes("preview_environments")}
+    if UNIQUE_PREVIEW_INDEX in indexes:
+        return
+    deleted = sync_conn.execute(text(_DEDUPE_PREVIEWS_SQL)).rowcount
+    if deleted:
+        logger.warning(
+            "Removed %d duplicate preview_environments row(s) before adding "
+            "the unique (repository, pr_number) index",
+            deleted,
+        )
+    sync_conn.execute(
+        text(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {UNIQUE_PREVIEW_INDEX} "
+            "ON preview_environments (repository, pr_number)"
+        )
+    )
+    logger.info("Ensured unique index %s", UNIQUE_PREVIEW_INDEX)

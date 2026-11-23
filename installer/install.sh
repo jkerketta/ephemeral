@@ -30,7 +30,10 @@ Usage: install.sh [--ci]
 
 Options:
   --ci     Non-interactive mode: configure only from environment variables
-           (GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, GITHUB_WEBHOOK_SECRET).
+           (GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, GITHUB_WEBHOOK_SECRET,
+           TRAEFIK_DOMAIN, EPHEMERAL_INGRESS, CLOUDFLARE_TUNNEL_TOKEN,
+           ACME_EMAIL, EPHEMERAL_TUNNEL_HOST). Unset variables keep the
+           values already in .env.
   -h, --help  Show this help.
 
 Environment overrides:
@@ -73,6 +76,21 @@ prompt_secret() {
     echo >&2
   fi
   printf -v "${__var}" '%s' "${reply}"
+}
+
+valid_hostname() {
+  # valid_hostname <value> — rejects characters that would break the
+  # Traefik Host(`...`) rule (backticks), whitespace and URL parts.
+  local value="$1"
+  [[ -n "${value}" ]] || return 1
+  [[ "${value}" != *'`'* && "${value}" != *[[:space:]]* && "${value}" != */* ]]
+}
+
+valid_ingress() {
+  case "$1" in
+    local|cloudflare-tunnel|acme) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 upsert_env_values() {
@@ -211,10 +229,20 @@ read_env_value() {
 CURRENT_APP_ID="$(read_env_value GITHUB_APP_ID)"
 CURRENT_KEY_PATH="$(read_env_value GITHUB_APP_PRIVATE_KEY_PATH)"
 CURRENT_WEBHOOK_SECRET="$(read_env_value GITHUB_WEBHOOK_SECRET)"
+CURRENT_DOMAIN="$(read_env_value TRAEFIK_DOMAIN)"
+CURRENT_INGRESS="$(read_env_value EPHEMERAL_INGRESS)"
+CURRENT_TUNNEL_TOKEN="$(read_env_value CLOUDFLARE_TUNNEL_TOKEN)"
+CURRENT_ACME_EMAIL="$(read_env_value ACME_EMAIL)"
+CURRENT_WEBHOOK_HOST="$(read_env_value EPHEMERAL_TUNNEL_HOST)"
 
 APP_ID=""
 KEY_PATH=""
 WEBHOOK_SECRET=""
+DOMAIN="${CURRENT_DOMAIN}"
+INGRESS="${CURRENT_INGRESS:-local}"
+TUNNEL_TOKEN="${CURRENT_TUNNEL_TOKEN}"
+ACME_EMAIL_VALUE="${CURRENT_ACME_EMAIL}"
+WEBHOOK_HOST="${CURRENT_WEBHOOK_HOST}"
 
 if [[ "${CI_MODE}" == true ]]; then
   log "--ci mode: reading configuration from environment variables only"
@@ -223,6 +251,20 @@ if [[ "${CI_MODE}" == true ]]; then
   WEBHOOK_SECRET="${GITHUB_WEBHOOK_SECRET:-${CURRENT_WEBHOOK_SECRET}}"
   if [[ -n "${KEY_PATH}" && ! -r "${KEY_PATH}" ]]; then
     die "--ci: GITHUB_APP_PRIVATE_KEY_PATH is set but not readable: ${KEY_PATH}"
+  fi
+  DOMAIN="${TRAEFIK_DOMAIN:-${CURRENT_DOMAIN}}"
+  INGRESS="${EPHEMERAL_INGRESS:-${CURRENT_INGRESS:-local}}"
+  TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-${CURRENT_TUNNEL_TOKEN}}"
+  ACME_EMAIL_VALUE="${ACME_EMAIL:-${CURRENT_ACME_EMAIL}}"
+  WEBHOOK_HOST="${EPHEMERAL_TUNNEL_HOST:-${CURRENT_WEBHOOK_HOST}}"
+  INGRESS="$(printf '%s' "${INGRESS}" | tr '[:upper:]' '[:lower:]')"
+  valid_ingress "${INGRESS}" \
+    || die "--ci: EPHEMERAL_INGRESS must be local, cloudflare-tunnel or acme (got '${INGRESS}')"
+  if [[ -n "${DOMAIN}" ]] && ! valid_hostname "${DOMAIN}"; then
+    die "--ci: TRAEFIK_DOMAIN must be a bare hostname (no backticks, spaces or slashes)"
+  fi
+  if [[ -n "${WEBHOOK_HOST}" ]] && ! valid_hostname "${WEBHOOK_HOST}"; then
+    die "--ci: EPHEMERAL_TUNNEL_HOST must be a bare hostname (no backticks, spaces or slashes)"
   fi
 else
   # Prompts read from /dev/tty, so they work even when piped via curl|bash.
@@ -257,6 +299,38 @@ else
     if [[ -z "${WEBHOOK_SECRET}" ]]; then
       WEBHOOK_SECRET="${CURRENT_WEBHOOK_SECRET}"
     fi
+
+    echo
+    log "Configure ingress (docs/INGRESS.md; press Enter to keep existing values)"
+    REPLY_VALUE=""
+    while :; do
+      prompt_reply REPLY_VALUE "Preview domain, e.g. preview.example.com or 127.0.0.1.sslip.io (current: ${CURRENT_DOMAIN:-unset})" "${CURRENT_DOMAIN}"
+      if [[ -z "${REPLY_VALUE}" ]]; then break; fi
+      if valid_hostname "${REPLY_VALUE}"; then DOMAIN="${REPLY_VALUE}"; break; fi
+      warn "Enter a bare hostname (no backticks, spaces or slashes)."
+    done
+    while :; do
+      prompt_reply REPLY_VALUE "Ingress mode: local | cloudflare-tunnel | acme (current: ${INGRESS})" "${INGRESS}"
+      REPLY_VALUE="$(printf '%s' "${REPLY_VALUE}" | tr '[:upper:]' '[:lower:]')"
+      if [[ -z "${REPLY_VALUE}" ]]; then break; fi
+      if valid_ingress "${REPLY_VALUE}"; then INGRESS="${REPLY_VALUE}"; break; fi
+      warn "Choose one of: local, cloudflare-tunnel, acme."
+    done
+    if [[ "${INGRESS}" == "cloudflare-tunnel" ]]; then
+      prompt_secret REPLY_VALUE "Cloudflare tunnel token" "${CURRENT_TUNNEL_TOKEN}"
+      if [[ -n "${REPLY_VALUE}" ]]; then TUNNEL_TOKEN="${REPLY_VALUE}"; fi
+    fi
+    if [[ "${INGRESS}" == "acme" ]]; then
+      prompt_reply REPLY_VALUE "Let's Encrypt account email (current: ${CURRENT_ACME_EMAIL:-unset})" "${CURRENT_ACME_EMAIL}"
+      if [[ -n "${REPLY_VALUE}" ]]; then ACME_EMAIL_VALUE="${REPLY_VALUE}"; fi
+    fi
+    while :; do
+      prompt_reply REPLY_VALUE "Webhook hostname GitHub delivers to, e.g. ephemeral.example.com (current: ${CURRENT_WEBHOOK_HOST:-unset})" "${CURRENT_WEBHOOK_HOST}"
+      if [[ -z "${REPLY_VALUE}" ]]; then break; fi
+      if valid_hostname "${REPLY_VALUE}"; then WEBHOOK_HOST="${REPLY_VALUE}"; break; fi
+      warn "Enter a bare hostname (no https://, path, backticks or spaces)."
+    done
+    unset REPLY_VALUE
   else
     warn "No terminal available for prompts; using existing .env values (use --ci for explicit env-var configuration)."
   fi
@@ -289,10 +363,40 @@ fi
 if [[ -n "${WEBHOOK_SECRET}" ]]; then
   UPSERT_ARGS+=("GITHUB_WEBHOOK_SECRET=${WEBHOOK_SECRET}")
 fi
+# Ingress: TRAEFIK_CERTRESOLVER follows the mode so the backend's
+# websecure router only requests certificates in acme mode.
+UPSERT_ARGS+=("EPHEMERAL_INGRESS=${INGRESS}")
+if [[ "${INGRESS}" == "acme" ]]; then
+  UPSERT_ARGS+=("TRAEFIK_CERTRESOLVER=le")
+else
+  UPSERT_ARGS+=("TRAEFIK_CERTRESOLVER=")
+fi
+if [[ -n "${DOMAIN}" ]]; then
+  UPSERT_ARGS+=("TRAEFIK_DOMAIN=${DOMAIN}")
+fi
+if [[ -n "${WEBHOOK_HOST}" ]]; then
+  UPSERT_ARGS+=("EPHEMERAL_TUNNEL_HOST=${WEBHOOK_HOST}")
+fi
+if [[ -n "${TUNNEL_TOKEN}" ]]; then
+  UPSERT_ARGS+=("CLOUDFLARE_TUNNEL_TOKEN=${TUNNEL_TOKEN}")
+fi
+if [[ -n "${ACME_EMAIL_VALUE}" ]]; then
+  UPSERT_ARGS+=("ACME_EMAIL=${ACME_EMAIL_VALUE}")
+fi
+upsert_env_values "${ENV_FILE}" "${UPSERT_ARGS[@]}"
 umask 022
-if [[ "${#UPSERT_ARGS[@]}" -gt 0 ]]; then
-  upsert_env_values "${ENV_FILE}" "${UPSERT_ARGS[@]}"
-  ok "Configuration written to ${ENV_FILE} (values not displayed)"
+ok "Configuration written to ${ENV_FILE} (values not displayed)"
+unset UPSERT_ARGS WEBHOOK_SECRET
+
+if [[ "${INGRESS}" == "cloudflare-tunnel" && -z "${TUNNEL_TOKEN}" ]]; then
+  warn "CLOUDFLARE_TUNNEL_TOKEN is not set; 'ephemeral start' will refuse until it is."
+fi
+unset TUNNEL_TOKEN
+if [[ "${INGRESS}" == "acme" && -z "${ACME_EMAIL_VALUE}" ]]; then
+  warn "ACME_EMAIL is not set; 'ephemeral start' will refuse until it is."
+fi
+if [[ "${INGRESS}" != "local" && -z "$(read_env_value EPHEMERAL_PREVIEW_BASIC_AUTH)" ]]; then
+  warn "Previews will be publicly reachable. Set EPHEMERAL_PREVIEW_BASIC_AUTH or protect *.${DOMAIN:-<domain>} with Cloudflare Access (docs/INGRESS.md)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -304,27 +408,36 @@ bash "${REPO_DIR}/installer/setup-cli.sh"
 # ---------------------------------------------------------------------------
 # 5. Done — next steps
 # ---------------------------------------------------------------------------
-cat <<'EOF'
+case "${INGRESS}" in
+  cloudflare-tunnel)
+    EXPOSE_HINT="In the Cloudflare dashboard, route *.${DOMAIN:-<domain>} and ${WEBHOOK_HOST:-<webhook-host>}
+       to http://traefik:80 (docs/INGRESS.md)." ;;
+  acme)
+    EXPOSE_HINT="Point DNS for *.${DOMAIN:-<domain>} and ${WEBHOOK_HOST:-<webhook-host>} at this host
+       and open ports 80 and 443 (docs/INGRESS.md)." ;;
+  *)
+    EXPOSE_HINT="Local ingress: previews resolve on this machine only. For webhooks,
+       expose port 80 with any tunnel and set EPHEMERAL_TUNNEL_HOST (docs/INGRESS.md)." ;;
+esac
 
-  Ephemeral is installed.
+cat <<EOF
+
+  Ephemeral is installed (ingress: ${INGRESS}).
 
   Next steps:
 
-    1. Start the stack:
+    1. Create and install the GitHub App: docs/GITHUB-APP.md
+
+    2. ${EXPOSE_HINT}
+
+    3. Start the stack:
 
          ephemeral start
 
-    2. Expose your webhook endpoint so GitHub can reach you. Pick one:
+    4. In your GitHub App settings, set the Webhook URL to:
 
-         ngrok http 80                  (https://ngrok.com)
-         cloudflared tunnel --url http://localhost:80
+         https://${WEBHOOK_HOST:-<webhook-host>}/webhook
 
-    3. In your GitHub App settings, point the Webhook URL at the tunnel:
-
-         https://<your-tunnel-hostname>/webhook
-
-  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|db] · ephemeral stop
-
-  Private project · https://github.com/jkerketta/ephemeral
+  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|db|cloudflared] · ephemeral stop
 
 EOF

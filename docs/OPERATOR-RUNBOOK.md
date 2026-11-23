@@ -19,9 +19,9 @@ or your dev clone).
 >    and the Compose v2 plugin, and the stack mounts the daemon socket
 >    read-write (Step 0.3 verifies it). If you are upgrading an existing
 >    install, run `docker compose build ephemeral` once after pulling.
-> 2. Traefik publishes port 8080 but serves nothing there: the static config
->    enables `api.dashboard` without `api.insecure` and defines no
->    `api@internal` router, so the API/dashboard is unreachable. See Step 1.4.
+> 2. Traefik's API/dashboard is not exposed: :8080 is no longer published
+>    (it served nothing: `api.dashboard` without `api.insecure` and no
+>    `api@internal` router). Add the router label in Step 1.4 if you need it.
 >
 > Gap 1 is verified automatically by [`scripts/smoke-check.sh`](../scripts/smoke-check.sh).
 ---
@@ -32,7 +32,7 @@ or your dev clone).
 |---|---|---|---|
 | P1 | Host OS | Linux (any recent distro) or macOS 13+; x86_64 or arm64 | `uname -a` |
 | P2 | Docker Engine + Compose v2 plugin | Engine ≥ 24, Compose ≥ v2.21 (`ps --format` Go templates) | `docker version --format '{{.Server.Version}}' && docker compose version` |
-| P3 | Free ports on host | 80 (Traefik web); 8080 optional (dashboard/API) | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
+| P3 | Free ports on host | 80 (Traefik web); 8080 is not published | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
 | P4 | Wildcard DNS for preview hosts | `pr-{n}-{repo}.<domain>` must resolve to the host | see DNS box below |
 | P5 | Ephemeral installed & configured | `.env` with `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `TRAEFIK_DOMAIN` set | `grep -c '^GITHUB_APP_ID=..' ~/.ephemeral/.env` → `1` |
 | P6 | GitHub App | Webhook URL pointed at your tunnel, subscribed to `pull_request`, installed on the test repos | GitHub App settings page |
@@ -195,8 +195,8 @@ round-trips in §2–§3.
 ### Step 1.4 — Traefik API reachability *(known gap #2)*
 
 The static config enables the dashboard without an insecure endpoint and
-defines no `api@internal` router, so :8080 serves nothing and the API is
-unroutable by default. If you want the API for verification (and
+defines no `api@internal` router, and :8080 is no longer published, so the
+API is unreachable by default. If you want the API for verification (and
 `smoke-check.sh` uses it as a fallback), add to the `ephemeral` service
 labels in `docker-compose.yml`:
 

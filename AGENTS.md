@@ -21,7 +21,6 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 ## Current roadmap
 
 - Gap assessment: `docs/STATUS-2026-11-23.md`; plan/spec: `docs/superpowers/plans/2026-11-23-v2-production-readiness.md` (finding IDs S*/R*/O* are cross-referenced in commits/tests).
-- Until task A2 lands, the real control network is `ephemeral_ephemeral-control` (compose prefix), not the `CONTROL_NETWORK_NAME` literal.
 - Live e2e without real GitHub: isolated compose project + mock GitHub API via `GITHUB_API_BASE_URL` (plan §3.3); run it beside an existing stack only with distinct container names, Traefik port, and router names (fixed `container_name`s and the `ephemeral` router name otherwise collide).
 
 ## Maintaining this file

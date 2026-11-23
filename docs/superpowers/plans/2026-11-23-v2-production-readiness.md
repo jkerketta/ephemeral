@@ -50,7 +50,7 @@ hash6      = sha1(lowercase(owner/repo)).hex[:6]
 scope      = f"{slug(owner)[:20]}-{slug(repo)[:20]}-{hash6}"   # injective via hash, ≤ 48 chars
 host_label = f"pr-{n}-{scope}"            # assert len ≤ 63, else shorten repo part
 hostname   = f"{host_label}.{PREVIEW_DOMAIN}"
-project    = f"eph-{n}-{scope}"           # lowercase, Compose-valid
+project    = f"ephemeral-pr-{n}-{scope}"  # lowercase, Compose-valid; prefix kept for sweeps/scripts
 router     = f"preview-{n}-{scope}"
 ```
 

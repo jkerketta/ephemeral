@@ -80,3 +80,12 @@ class WebhookEvent(BaseModel):
     # ``repositories_removed``.
     account_login: str | None = None
     repositories: list[str] | None = None
+    # pull_request events only (trust policy, plan §1.6). Defaults keep
+    # older callers working: a same-repo, non-draft, unlabeled PR.
+    draft: bool = False
+    # True when the head repo is gone (null) or differs from the base repo.
+    is_fork: bool = False
+    labels: list[str] = []
+    # The label added/removed by a labeled/unlabeled event.
+    label: str | None = None
+    sender_login: str | None = None

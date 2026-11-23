@@ -19,17 +19,31 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.config import get_settings
 from app.database import async_session
 from app.readiness import is_configured
 from app.schemas import WebhookEvent, WebhookResponse
 from app.services.docker import DockerService
 from app.services.github import GitHubService, WebhookVerificationError
+from app.services.policy import evaluate, is_maintainer, warn_insecure_exposure
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 _github_service: GitHubService | None = None
+
+# B6: warn once per process when previews are public and unauthenticated.
+_exposure_checked = False
+
+
+def check_exposure_once() -> None:
+    """Run :func:`warn_insecure_exposure` on the first webhook request."""
+    global _exposure_checked  # noqa: PLW0603
+    if _exposure_checked:
+        return
+    _exposure_checked = True
+    warn_insecure_exposure(get_settings())
 
 # Background tasks for in-flight PR event processing. Holding strong
 # references keeps them from being garbage-collected mid-build.
@@ -189,12 +203,15 @@ def parse_webhook_event(
     branch: str | None = None
     commit_sha: str | None = None
     repositories: list[str] | None = None
+    pr_fields: dict[str, Any] = {}
 
     if event_type == "pull_request":
         pr_data = payload.get("pull_request", {})
         pr_number = pr_data.get("number")
-        branch = pr_data.get("head", {}).get("ref")
-        commit_sha = pr_data.get("head", {}).get("sha")
+        head = pr_data.get("head") or {}
+        branch = head.get("ref")
+        commit_sha = head.get("sha")
+        pr_fields = _pr_trust_fields(payload, pr_data, head, repo_full_name)
     elif event_type == "installation":
         repositories = _repo_names(payload.get("repositories"))
     elif event_type == "installation_repositories":
@@ -213,7 +230,42 @@ def parse_webhook_event(
         installation_id=installation_id,
         account_login=account_login,
         repositories=repositories,
+        **pr_fields,
     )
+
+
+def _pr_trust_fields(
+    payload: dict[str, Any],
+    pr_data: dict[str, Any],
+    head: dict[str, Any],
+    repo_full_name: str | None,
+) -> dict[str, Any]:
+    """Extract the trust-policy inputs (draft, fork, labels, sender)."""
+    head_repo = head.get("repo")
+    head_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    # A deleted fork arrives as ``head.repo: null``; a missing head repo
+    # is treated the same way (fail closed: untrusted).
+    is_fork = (
+        not isinstance(head_name, str)
+        or not isinstance(repo_full_name, str)
+        or head_name.lower() != repo_full_name.lower()
+    )
+    labels = [
+        entry["name"]
+        for entry in pr_data.get("labels") or []
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    ]
+    label_obj = payload.get("label")
+    label = label_obj.get("name") if isinstance(label_obj, dict) else None
+    sender = payload.get("sender")
+    sender_login = sender.get("login") if isinstance(sender, dict) else None
+    return {
+        "draft": bool(pr_data.get("draft", False)),
+        "is_fork": is_fork,
+        "labels": labels,
+        "label": label if isinstance(label, str) else None,
+        "sender_login": sender_login if isinstance(sender_login, str) else None,
+    }
 
 
 def _repo_names(entries: Any) -> list[str] | None:
@@ -248,47 +300,57 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
     if not event.repository_full_name or not event.pr_number:
         return {"status": "ignored", "message": "Missing required PR data"}
 
+    decision = evaluate(event, get_settings())
+    if not (decision.build or decision.destroy):
+        logger.info(
+            "PR event ignored: repo=%s pr=%s action=%s reason=%s",
+            event.repository_full_name,
+            event.pr_number,
+            event.action,
+            decision.reason,
+        )
+        return {"status": "ignored", "message": decision.reason}
+
     owner, repo = event.repository_full_name.split("/", 1)
     service = get_github_service()
+
+    if decision.check_maintainer and not await is_maintainer(
+        service, owner, repo, event.sender_login
+    ):
+        logger.info(
+            "Fork label on repo=%s pr=%s added by %s, who lacks write "
+            "access; not building",
+            event.repository_full_name,
+            event.pr_number,
+            event.sender_login,
+        )
+        return {
+            "status": "ignored",
+            "message": "Fork label added by a non-maintainer",
+        }
 
     async with async_session() as db:
         docker_service = DockerService(db_session=db)
 
-        if event.action in ("opened", "reopened"):
-            result = await service.create_preview(
-                owner,
-                repo,
-                event.pr_number,
-                event.branch or "",
-                event.commit_sha or "",
-                docker_service=docker_service,
-            )
-            await db.commit()
-            return {"status": result["status"], "message": f"Preview {result['status']}"}
-
-        if event.action == "synchronize":
-            await service.teardown_preview(
-                owner, repo, event.pr_number, docker_service=docker_service
-            )
-            result = await service.create_preview(
-                owner,
-                repo,
-                event.pr_number,
-                event.branch or "",
-                event.commit_sha or "",
-                docker_service=docker_service,
-            )
-            await db.commit()
-            return {"status": result["status"], "message": f"Preview {result['status']}"}
-
-        if event.action == "closed":
+        if decision.destroy:
             result = await service.teardown_preview(
                 owner, repo, event.pr_number, docker_service=docker_service
             )
             await db.commit()
             return {"status": result["status"], "message": result["message"]}
 
-    return {"status": "ignored", "message": f"Unhandled PR action: {event.action}"}
+        # Build: create_preview is an in-place upsert, so synchronize
+        # never tears the old stack down first (no downtime gap).
+        result = await service.create_preview(
+            owner,
+            repo,
+            event.pr_number,
+            event.branch or "",
+            event.commit_sha or "",
+            docker_service=docker_service,
+        )
+        await db.commit()
+        return {"status": result["status"], "message": f"Preview {result['status']}"}
 
 
 async def teardown_installation_previews(
@@ -450,6 +512,8 @@ async def receive_webhook(
             "GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET and the app private "
             "key must be set (see server logs)",
         )
+
+    check_exposure_once()
 
     raw_body = await _read_body_capped(request)
     if raw_body is None:

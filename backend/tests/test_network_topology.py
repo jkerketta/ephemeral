@@ -75,10 +75,29 @@ class TestRootComposeTopology:
         assert self._networks_of("db") == {"ephemeral-control"}
 
 
+def _traefik_args() -> dict[str, str]:
+    """Traefik static config as ``{"--flag": "value"}`` from compose."""
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    args: dict[str, str] = {}
+    for arg in compose["services"]["traefik"]["command"]:
+        key, _, value = arg.partition("=")
+        args[key.lower()] = value
+    return args
+
+
 class TestTraefikProviderConfig:
+    def test_static_config_file_is_gone(self) -> None:
+        """Traefik reads one static source: CLI args in compose. A stale
+        traefik.yml would silently be ignored (or override the args)."""
+        assert not (REPO_ROOT / "traefik" / "traefik.yml").exists()
+        compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+        volumes = compose["services"]["traefik"]["volumes"]
+        assert not any("traefik.yml" in v for v in volumes)
+
     def test_provider_filters_on_the_proxy_network(self) -> None:
-        config = yaml.safe_load(
-            (REPO_ROOT / "traefik" / "traefik.yml").read_text()
-        )
-        provider_network = config["providers"]["docker"]["network"]
-        assert provider_network == "ephemeral-proxy"
+        args = _traefik_args()
+        assert args["--providers.docker.network"] == "ephemeral-proxy"
+        assert args["--providers.docker.network"] == docker_module.NETWORK_NAME
+
+    def test_provider_is_opt_in(self) -> None:
+        assert _traefik_args()["--providers.docker.exposedbydefault"] == "false"

@@ -386,7 +386,7 @@ class TestHandlePullRequest:
         """Should return ignored for unhandled PR actions."""
         event = WebhookEvent(
             event_type="pull_request",
-            action="labeled",
+            action="edited",
             repository_full_name="owner/repo",
             pr_number=42,
             branch="main",
@@ -396,4 +396,4 @@ class TestHandlePullRequest:
         result = await handle_pull_request(event)
 
         assert result["status"] == "ignored"
-        assert "Unhandled PR action" in result["message"]
+        assert "unhandled PR action" in result["message"]

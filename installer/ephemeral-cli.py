@@ -5,7 +5,7 @@ Manage the self-hosted Ephemeral stack (backend, database, Traefik) with
 docker compose and inspect the preview environments it orchestrates.
 
 Usage:
-    ephemeral start          Start the Ephemeral stack and wait until healthy.
+    ephemeral start [--build] Start the Ephemeral stack and wait until healthy.
     ephemeral stop           Stop the stack (volumes are preserved).
     ephemeral status         Show container states, health, and preview count.
     ephemeral logs [SERVICE] Follow compose logs (optionally for one service).
@@ -24,9 +24,15 @@ from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_DIR / "docker-compose.yml"
+# Optional operator overrides (e.g. ACME DNS-01, docs/INGRESS.md). Passing
+# -f explicitly disables compose's own override auto-discovery, so the CLI
+# adds it back when present.
+OVERRIDE_FILE_NAME = "docker-compose.override.yml"
 ENV_FILE = REPO_DIR / ".env"
 HEALTH_TIMEOUT_SECONDS = 90
 PREVIEW_LABEL = "ephemeral.preview=true"
+INGRESS_MODES = ("local", "cloudflare-tunnel", "acme")
+CLOUDFLARE_PROFILE = "cloudflare"
 
 
 class Ansi:
@@ -72,7 +78,7 @@ def run_compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[s
     """Run a docker compose command inside the repository directory."""
     if not COMPOSE_FILE.exists():
         fail(f"docker-compose.yml not found at {COMPOSE_FILE}. Is the repo intact?")
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), *args]
+    cmd = ["docker", "compose", *compose_file_args(), *args]
     try:
         result = subprocess.run(cmd, cwd=str(REPO_DIR), check=check)
     except FileNotFoundError:
@@ -80,6 +86,15 @@ def run_compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[s
     except subprocess.CalledProcessError as exc:
         raise SystemExit(exc.returncode)
     return result
+
+
+def compose_file_args() -> list[str]:
+    """``-f`` flags: the stack file plus the operator override, if any."""
+    files = ["-f", str(COMPOSE_FILE)]
+    override = REPO_DIR / OVERRIDE_FILE_NAME
+    if override.exists():
+        files += ["-f", str(override)]
+    return files
 
 
 def capture(*cmd: str) -> tuple[int, str]:
@@ -109,8 +124,28 @@ def read_env_file() -> dict[str, str]:
     return values
 
 
+def effective_env(key: str, default: str = "") -> str:
+    """Process environment first, then .env (how docker compose resolves)."""
+    from_env = os.environ.get(key)
+    if from_env is not None:
+        return from_env.strip()
+    return read_env_file().get(key, default).strip()
+
+
 def traefik_domain() -> str:
     return read_env_file().get("TRAEFIK_DOMAIN", "ephemeral.local")
+
+
+def ingress_mode() -> str:
+    """Configured EPHEMERAL_INGRESS, lowercased ('local' when unset)."""
+    return (effective_env("EPHEMERAL_INGRESS") or "local").lower()
+
+
+def compose_profile_args() -> list[str]:
+    """Extra compose flags for the configured ingress (cloudflared)."""
+    if ingress_mode() == "cloudflare-tunnel":
+        return ["--profile", CLOUDFLARE_PROFILE]
+    return []
 
 
 def check_backend_health(timeout_seconds: int = 5) -> bool:
@@ -173,17 +208,61 @@ def require_webhook_secret() -> None:
     )
 
 
-def cmd_start(_args: argparse.Namespace) -> None:
+def require_ingress_config() -> None:
+    """Refuse to start with an ingress setup that cannot work.
+
+    Each of these fails silently at runtime otherwise: cloudflared
+    crash-loops without a token, ACME never issues without an email, and
+    a backtick in EPHEMERAL_TUNNEL_HOST breaks the backend router rule so
+    Traefik drops it (every webhook then 404s).
+    """
+    mode = ingress_mode()
+    if mode not in INGRESS_MODES:
+        fail(
+            f"EPHEMERAL_INGRESS={mode!r} is not one of {', '.join(INGRESS_MODES)}; "
+            f"refusing to start.\n  Fix: set it in {ENV_FILE} (see docs/INGRESS.md)."
+        )
+    if mode == "cloudflare-tunnel" and not effective_env("CLOUDFLARE_TUNNEL_TOKEN"):
+        fail(
+            "EPHEMERAL_INGRESS=cloudflare-tunnel but CLOUDFLARE_TUNNEL_TOKEN is "
+            "not set; refusing to start.\n  Fix: create a tunnel in the "
+            "Cloudflare dashboard and set CLOUDFLARE_TUNNEL_TOKEN in "
+            f"{ENV_FILE} (see docs/INGRESS.md)."
+        )
+    if mode == "acme" and not effective_env("ACME_EMAIL"):
+        fail(
+            "EPHEMERAL_INGRESS=acme but ACME_EMAIL is not set; refusing to "
+            f"start.\n  Fix: set ACME_EMAIL=<you@example.com> in {ENV_FILE}."
+        )
+    if "`" in effective_env("EPHEMERAL_TUNNEL_HOST"):
+        fail(
+            "EPHEMERAL_TUNNEL_HOST contains a backtick, which breaks the "
+            "Traefik router rule; refusing to start.\n  Fix: set it to a bare "
+            f"hostname (e.g. ephemeral.example.com) in {ENV_FILE}."
+        )
+
+
+def cmd_start(args: argparse.Namespace) -> None:
     require_docker_running()
     require_webhook_secret()
-    info("Starting the Ephemeral stack (traefik, ephemeral, db)...")
-    run_compose("up", "-d")
+    require_ingress_config()
+    mode = ingress_mode()
+    services = "traefik, ephemeral, db"
+    if mode == "cloudflare-tunnel":
+        services += ", cloudflared"
+    info(f"Starting the Ephemeral stack ({services}; ingress={mode})...")
+    up_args = ["up", "-d"]
+    if getattr(args, "build", False):
+        up_args.append("--build")
+    run_compose(*compose_profile_args(), *up_args)
     if wait_for_health(HEALTH_TIMEOUT_SECONDS):
         ok(f"Ephemeral is up and healthy (http://{traefik_domain()}).")
-        warn(
-            "Reminder: 'ephemeral.local' resolves only via your /etc/hosts or "
-            "a tunnel; use one when wiring GitHub webhooks."
-        )
+        if mode == "local":
+            warn(
+                "Reminder: with EPHEMERAL_INGRESS=local, preview hostnames "
+                "resolve only via /etc/hosts or a wildcard DNS name such as "
+                "127.0.0.1.sslip.io (see docs/INGRESS.md)."
+            )
     else:
         fail(
             f"Backend did not become healthy within {HEALTH_TIMEOUT_SECONDS}s. "
@@ -194,7 +273,7 @@ def cmd_start(_args: argparse.Namespace) -> None:
 def cmd_stop(_args: argparse.Namespace) -> None:
     require_docker_running()
     info("Stopping the Ephemeral stack (volumes are kept)...")
-    run_compose("down")
+    run_compose(*compose_profile_args(), "down")
     ok("Stack stopped. Data volumes were preserved.")
 
 
@@ -206,8 +285,7 @@ def cmd_status(_args: argparse.Namespace) -> None:
     code, output = capture(
         "docker",
         "compose",
-        "-f",
-        str(COMPOSE_FILE),
+        *compose_file_args(),
         "ps",
         "--format",
         "table {{.Name}}\t{{.Service}}\t{{.Status}}",
@@ -250,13 +328,13 @@ def cmd_status(_args: argparse.Namespace) -> None:
 def cmd_logs(args: argparse.Namespace) -> None:
     require_docker_running()
     service = args.service
-    known = {"traefik", "ephemeral", "db"}
+    known = {"traefik", "ephemeral", "db", "cloudflared"}
     if service is not None and service not in known:
         warn(f"'{service}' is not a known service ({', '.join(sorted(known))}); passing it to compose anyway.")
     args_list = ["logs", "--follow", "--tail=100"]
     if service is not None:
         args_list.append(service)
-    run_compose(*args_list)
+    run_compose(*compose_profile_args(), *args_list)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -267,6 +345,11 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     start_parser = subparsers.add_parser("start", help="Start the Ephemeral stack and wait for health")
+    start_parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Rebuild images before starting (docker compose up -d --build)",
+    )
     start_parser.set_defaults(func=cmd_start)
 
     stop_parser = subparsers.add_parser("stop", help="Stop the Ephemeral stack (keeps volumes)")
@@ -276,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.set_defaults(func=cmd_status)
 
     logs_parser = subparsers.add_parser("logs", help="Follow compose logs, optionally for one service")
-    logs_parser.add_argument("service", nargs="?", default=None, help="traefik | ephemeral | db")
+    logs_parser.add_argument("service", nargs="?", default=None, help="traefik | ephemeral | db | cloudflared")
     logs_parser.set_defaults(func=cmd_logs)
 
     return parser

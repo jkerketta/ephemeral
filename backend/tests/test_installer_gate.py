@@ -230,3 +230,16 @@ class TestIngressGates:
 
         assert cli.main(["start", "--build"]) == 0
         assert calls == [("up", "-d", "--build")]
+
+
+class TestComposeFiles:
+    def test_override_file_is_included_when_present(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _load_cli(tmp_path, monkeypatch)
+        base = ["-f", str(cli.COMPOSE_FILE)]
+        assert cli.compose_file_args() == base
+
+        override = tmp_path / "docker-compose.override.yml"
+        override.write_text("services: {}\n")
+        assert cli.compose_file_args() == [*base, "-f", str(override)]

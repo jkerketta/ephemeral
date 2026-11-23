@@ -24,6 +24,10 @@ from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_DIR / "docker-compose.yml"
+# Optional operator overrides (e.g. ACME DNS-01, docs/INGRESS.md). Passing
+# -f explicitly disables compose's own override auto-discovery, so the CLI
+# adds it back when present.
+OVERRIDE_FILE_NAME = "docker-compose.override.yml"
 ENV_FILE = REPO_DIR / ".env"
 HEALTH_TIMEOUT_SECONDS = 90
 PREVIEW_LABEL = "ephemeral.preview=true"
@@ -74,7 +78,7 @@ def run_compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[s
     """Run a docker compose command inside the repository directory."""
     if not COMPOSE_FILE.exists():
         fail(f"docker-compose.yml not found at {COMPOSE_FILE}. Is the repo intact?")
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), *args]
+    cmd = ["docker", "compose", *compose_file_args(), *args]
     try:
         result = subprocess.run(cmd, cwd=str(REPO_DIR), check=check)
     except FileNotFoundError:
@@ -82,6 +86,15 @@ def run_compose(*args: str, check: bool = True) -> subprocess.CompletedProcess[s
     except subprocess.CalledProcessError as exc:
         raise SystemExit(exc.returncode)
     return result
+
+
+def compose_file_args() -> list[str]:
+    """``-f`` flags: the stack file plus the operator override, if any."""
+    files = ["-f", str(COMPOSE_FILE)]
+    override = REPO_DIR / OVERRIDE_FILE_NAME
+    if override.exists():
+        files += ["-f", str(override)]
+    return files
 
 
 def capture(*cmd: str) -> tuple[int, str]:
@@ -272,8 +285,7 @@ def cmd_status(_args: argparse.Namespace) -> None:
     code, output = capture(
         "docker",
         "compose",
-        "-f",
-        str(COMPOSE_FILE),
+        *compose_file_args(),
         "ps",
         "--format",
         "table {{.Name}}\t{{.Service}}\t{{.Status}}",

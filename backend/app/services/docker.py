@@ -293,6 +293,7 @@ def _subprocess_env(settings: Settings) -> dict[str, str]:
     """
     home = Path(_SUBPROCESS_HOME)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _link_cli_plugins(home)
     return {
         "PATH": os.environ.get("PATH") or _DEFAULT_PATH,
         "HOME": str(home),
@@ -301,6 +302,29 @@ def _subprocess_env(settings: Settings) -> dict[str, str]:
         "COMPOSE_BAKE": "false",
         "GIT_TERMINAL_PROMPT": "0",
     }
+
+
+def _link_cli_plugins(home: Path) -> None:
+    """Expose only the real user's docker CLI plugins in the isolated HOME.
+
+    Docker Desktop (and per-user Linux installs) put the compose plugin
+    in ``~/.docker/cli-plugins``; without it ``docker compose`` is not a
+    command. Only that directory is linked — never ``config.json``
+    (registry credentials) or the rest of ``~/.docker``.
+    """
+    real_home = os.environ.get("HOME")
+    if not real_home:
+        return
+    source = Path(real_home) / ".docker" / "cli-plugins"
+    if not source.is_dir() or source.resolve() == (home / ".docker" / "cli-plugins").resolve():
+        return
+    target = home / ".docker" / "cli-plugins"
+    try:
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        if not target.is_symlink() and not target.exists():
+            target.symlink_to(source, target_is_directory=True)
+    except OSError:
+        logger.debug("Could not link docker CLI plugins into %s", home, exc_info=True)
 
 
 def _redact_url_credentials(text: str) -> str:
@@ -1138,6 +1162,7 @@ class DockerService:
                     self._settings.traefik_domain,
                     port,
                     repo_scope,
+                    repo_full_name=repo_full_name,
                 ),
             },
             "detach": True,

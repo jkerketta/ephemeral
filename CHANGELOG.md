@@ -5,6 +5,35 @@ All notable changes to Ephemeral are documented here. Versions follow the
 
 ## Unreleased — Phase A hotfixes (2026-11-23)
 
+Finding IDs refer to `docs/STATUS-2026-11-23.md`.
+
+- **Secrets no longer leak into PR stacks (S1, critical).** Every compose and
+  git subprocess runs with a minimal explicit env (PATH, isolated HOME,
+  DOCKER_HOST, BuildKit flags); `${GITHUB_WEBHOOK_SECRET}` in a PR compose no
+  longer interpolates the backend's secret. Only the user's docker CLI plugin
+  dir is linked into the isolated HOME. Git now runs via `subprocess`
+  (GitPython always copied `os.environ`).
+- **Compose privilege filter closes known bypasses (S2, S3).** Rejects
+  `include`, cross-file `extends`, `$` interpolation in security-relevant
+  keys, all bind mounts (relative ones resolve on the host), file-backed
+  `secrets`/`configs`, `env_file`/build context/dockerfile outside the
+  checkout (symlink-aware), dangerous `build` options, `ports`, host
+  `ipc`/`uts`/`userns`/`cgroup`, unconfined `security_opt`, `sysctls`,
+  `volumes_from`, `runtime`, `gpus`, external/explicitly-named networks and
+  volumes, and `network_mode` other than `none`/`service:<same file>`.
+- **Collision-free naming (S4, R13).** Scope is `slug(owner)-slug(repo)-hash6`
+  (lowercase, ≤ 48 chars, DNS labels ≤ 63); containers/projects/hostnames
+  change for new previews, teardown also cleans legacy names. Labels gain
+  `ephemeral.managed` and `ephemeral.repo`.
+- **No orphans on GitHub errors (R5, R14, R16).** Rows are persisted as
+  `building` and committed before any GitHub call; notifications are
+  best-effort; failures persist `failed`; teardown falls back to label-based
+  cleanup; unique `(repository, pr_number)` index with idempotent dedupe
+  guard; fixed the `teardown_preview` NameError.
+- **Missed events (R8).** `reopened` builds a preview; `installation.deleted`
+  / `.suspend` and `installation_repositories.removed` tear previews down.
+- Compose teardown is `down -v --rmi local --remove-orphans` (R6).
+
 - Control network now has an explicit `name: ephemeral-control` and is
   `internal: true`, so the backend's preview-strip matches the real network
   (S3, S8). Postgres password is configurable via `POSTGRES_PASSWORD`

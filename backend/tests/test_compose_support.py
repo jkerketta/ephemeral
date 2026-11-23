@@ -1100,6 +1100,20 @@ class TestAttachTraefik:
         assert "tmpfs" not in kwargs
         assert kwargs["user"] == "node"  # original User preserved
 
+    def test_recreated_web_carries_repo_label(self, settings: Settings) -> None:
+        """Label-based teardown needs ephemeral.repo on stack web containers."""
+        web = _make_container("web-id", labels={"ephemeral.web": "true"})
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        service.attach_traefik(["x"], 7, "scope", repo_full_name="Owner/Repo")
+
+        labels = mock_client.containers.run.call_args.kwargs["labels"]
+        assert labels["ephemeral.repo"] == "owner/repo"
+        assert labels["ephemeral.managed"] == "true"
+
     def test_hardened_default_when_no_label(self, settings: Settings) -> None:
         settings.traefik_domain = "ephemeral.local"
         settings.default_port = 3000

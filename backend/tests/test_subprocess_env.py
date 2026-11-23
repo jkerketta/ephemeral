@@ -202,3 +202,32 @@ def test_real_child_processes_never_see_secrets(
         assert "GITHUB_WEBHOOK_SECRET" not in env
         assert "DATABASE_URL" not in env
         assert env["HOME"] == str(_secret_env)
+
+
+def test_cli_plugins_linked_without_docker_config(tmp_path, monkeypatch) -> None:
+    """Isolated HOME still finds the user's compose plugin, never config.json."""
+    from app.services import docker as docker_module
+
+    real = tmp_path / "real"
+    (real / ".docker" / "cli-plugins").mkdir(parents=True)
+    (real / ".docker" / "config.json").write_text('{"auths": {"x": {}}}')
+    iso = tmp_path / "iso"
+    monkeypatch.setenv("HOME", str(real))
+    monkeypatch.setattr(docker_module, "_SUBPROCESS_HOME", str(iso))
+
+    env = docker_module._subprocess_env(docker_module.get_settings())
+
+    assert env["HOME"] == str(iso)
+    link = iso / ".docker" / "cli-plugins"
+    assert link.is_symlink() and link.resolve() == (real / ".docker" / "cli-plugins").resolve()
+    assert not (iso / ".docker" / "config.json").exists()
+    docker_module._subprocess_env(docker_module.get_settings())  # idempotent
+
+
+def test_cli_plugins_absent_is_noop(tmp_path, monkeypatch) -> None:
+    from app.services import docker as docker_module
+
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.setattr(docker_module, "_SUBPROCESS_HOME", str(tmp_path / "iso"))
+    docker_module._subprocess_env(docker_module.get_settings())
+    assert not (tmp_path / "iso" / ".docker").exists()

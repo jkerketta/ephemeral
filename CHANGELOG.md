@@ -3,6 +3,20 @@
 All notable changes to Ephemeral are documented here. Versions follow the
 `APP_VERSION` reported by `GET /health`.
 
+## Unreleased — Phase A hotfixes (2026-11-23)
+
+- Control network now has an explicit `name: ephemeral-control` and is
+  `internal: true`, so the backend's preview-strip matches the real network
+  (S3, S8). Postgres password is configurable via `POSTGRES_PASSWORD`
+  (default unchanged); the installer generates one for fresh `.env` files.
+- App logging is now configured (`LOG_LEVEL`, optional `LOG_FORMAT=json`), so
+  INFO logs are visible (R7).
+- Image sweep no longer crashes on ISO-8601 `Created`; retention is
+  `EPHEMERAL_IMAGE_RETENTION_DAYS` (default 3); teardown removes the
+  `ephemeral-preview:` image and refuses non-preview containers (R6).
+- Dropped the dead `8080:8080` Traefik publish; `TRAEFIK_PLATFORM` override;
+  smoke check gains `host-disk-free` and tolerates an unexposed Traefik API (O1).
+
 ## Unreleased — Live-validation fixes (2026-09-16)
 
 Findings from the adversarial review of the first live-host validation run

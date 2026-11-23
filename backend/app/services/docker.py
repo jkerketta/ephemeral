@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -194,6 +195,40 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-9;?]*[A-Za-z]"  # CSI sequences
     r"|\x1b\][^\x07]*\x07"  # OSC sequences (window title etc.)
 )
+
+
+def _parse_image_created(value: Any) -> float | None:
+    """Parse docker-py's image ``Created`` into epoch seconds.
+
+    Accepts int/float epochs or ISO-8601 strings such as
+    ``2026-09-16T18:29:05.159194429Z`` (nanosecond fraction, ``Z``).
+    Returns None when unparseable.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    match = re.match(
+        r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", text
+    )
+    if not match:
+        return None
+    base, frac, tz = match.groups()
+    text = base + (f".{frac[:6]}" if frac else "") + tz
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 class DockerServiceError(Exception):
@@ -891,19 +926,55 @@ class DockerService:
         )
 
     def _stop_container_sync(self, container_id: str) -> None:
-        """Stop and remove a preview container. Runs in thread pool."""
+        """Stop and remove a preview container. Runs in thread pool.
+
+        Refuses containers lacking the ``ephemeral.preview=true`` label so
+        a tampered DB row cannot point teardown at traefik/the backend.
+        After removal, the preview image is removed best-effort.
+        """
         client = self._get_client()
         try:
             container = client.containers.get(container_id)
+            labels = getattr(container, "labels", None) or {}
+            if not isinstance(labels, dict) or (
+                labels.get("ephemeral.preview") != "true"
+            ):
+                logger.warning(
+                    "Refusing to remove non-preview container %s",
+                    container_id[:12],
+                )
+                raise DockerServiceError(
+                    f"refusing to remove non-preview container {container_id[:12]}"
+                )
+            image_tags = self._preview_image_tags(container)
             container.stop(timeout=10)
             container.remove(force=True)
             logger.info("Stopped and removed container %s", container_id[:12])
         except NotFound:
             logger.warning("Container %s not found, already removed", container_id[:12])
+            return
         except DockerException as exc:
             raise DockerServiceError(
                 f"Failed to stop container: {exc}"
             ) from exc
+        for tag in image_tags:
+            try:
+                client.images.remove(tag)
+                logger.info("Removed preview image %s", tag)
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                logger.info("Preview image %s not removed: %s", tag, exc)
+
+    @staticmethod
+    def _preview_image_tags(container: Any) -> list[str]:
+        """Return ``ephemeral-preview:`` tags of the container's image."""
+        try:
+            tags = container.image.tags or []
+        except Exception:  # noqa: BLE001 - image metadata is optional
+            return []
+        return [
+            t for t in tags
+            if isinstance(t, str) and t.startswith("ephemeral-preview:")
+        ]
 
     async def stop_container(self, container_id: str) -> None:
         """Stop and remove a preview container."""
@@ -911,7 +982,7 @@ class DockerService:
             get_docker_executor(), self._stop_container_sync, container_id
         )
 
-    async def sweep_stale_images(self, max_age_days: int = 7) -> list[str]:
+    async def sweep_stale_images(self, max_age_days: int = 3) -> list[str]:
         """Delete ``ephemeral``-prefixed images older than the cutoff.
 
         Every synchronize mints a new SHA-tagged image and teardown never
@@ -934,7 +1005,12 @@ class DockerService:
                 ]
                 if not tags:
                     continue  # unrelated image (or dangling, unattributable)
-                created = float((image.attrs or {}).get("Created", 0))
+                created = _parse_image_created((image.attrs or {}).get("Created"))
+                if created is None:
+                    logger.debug(
+                        "Skipping image %s: unparseable Created attr", tags
+                    )
+                    continue
                 if created > cutoff:
                     continue
                 for tag in tags:

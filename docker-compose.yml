@@ -3,14 +3,14 @@ services:
     image: traefik:v3.7.13
     # v3.7.13's arm64 manifest is mislabeled (amd64 binary inside), so pin
     # the platform explicitly; Rosetta emulation is negligible for a router.
-    platform: linux/amd64
+    # Override with TRAEFIK_PLATFORM in .env if needed.
+    platform: ${TRAEFIK_PLATFORM:-linux/amd64}
     container_name: traefik
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     ports:
       - "80:80"
-      - "8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
@@ -22,7 +22,7 @@ services:
     container_name: ephemeral
     restart: unless-stopped
     environment:
-      - DATABASE_URL=postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral
+      - DATABASE_URL=postgresql+asyncpg://ephemeral:${POSTGRES_PASSWORD:-ephemeral}@db:5432/ephemeral
       - GITHUB_APP_ID=${GITHUB_APP_ID:-}
       - GITHUB_APP_CLIENT_ID=${GITHUB_APP_CLIENT_ID:-}
       # The container always reads the key from this fixed internal path;
@@ -65,7 +65,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ephemeral
-      POSTGRES_PASSWORD: ephemeral
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ephemeral}
       POSTGRES_DB: ephemeral
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ephemeral -d ephemeral"]
@@ -86,9 +86,13 @@ networks:
     name: ephemeral-proxy
     driver: bridge
   # Control plane: backend + Postgres only. Preview containers are never
-  # attached to this network (the backend strips it on recreate).
+  # attached to this network (the backend strips it on recreate). The
+  # explicit name must match CONTROL_NETWORK_NAME in docker.py; internal
+  # because Postgres needs no egress (the backend keeps it via the proxy net).
   ephemeral-control:
+    name: ephemeral-control
     driver: bridge
+    internal: true
 
 volumes:
   pgdata:

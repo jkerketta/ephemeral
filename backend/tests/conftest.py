@@ -76,3 +76,16 @@ def write_test_private_key(rsa_key_pair: tuple[str, str], tmp_path: MagicMock) -
     key_path = tmp_path / "test-key.pem"
     key_path.write_text(rsa_key_pair[0])
     return str(key_path)
+
+
+@pytest.fixture(autouse=True)
+def _app_logs_reach_caplog() -> Generator[None, None, None]:
+    """``app`` logger has propagate=False in production (no double logs);
+    caplog hooks the root logger, so re-enable propagation per test."""
+    import logging
+
+    app_logger = logging.getLogger("app")
+    previous = app_logger.propagate
+    app_logger.propagate = True
+    yield
+    app_logger.propagate = previous

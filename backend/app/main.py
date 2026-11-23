@@ -1,7 +1,9 @@
 """Ephemeral - PR sandbox orchestrator."""
 
 import asyncio
+import json
 import logging
+import logging.config
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
@@ -13,6 +15,60 @@ from app.readiness import is_configured
 from app.routers import health, webhook
 from app.services.docker import DockerService, shutdown_docker_executor
 
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line: ts, level, logger, msg, exc."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(
+            {
+                "ts": self.formatTime(record),
+                "level": record.levelname,
+                "logger": record.name,
+                "msg": record.getMessage(),
+                "exc": self.formatException(record.exc_info)
+                if record.exc_info
+                else None,
+            }
+        )
+
+
+def configure_logging(settings: Settings | None = None) -> None:
+    """Route the ``app`` logger hierarchy to stderr at LOG_LEVEL."""
+    settings = settings or get_settings()
+    level = (settings.log_level or "INFO").upper()
+    if level not in logging.getLevelNamesMapping():
+        level = "INFO"
+    formatter = (
+        {"()": "app.main.JsonFormatter"}
+        if settings.log_format.lower() == "json"
+        else {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}
+    )
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "formatters": {"app": formatter},
+            "handlers": {
+                "app_stderr": {
+                    "class": "logging.StreamHandler",
+                    "stream": "ext://sys.stderr",
+                    "formatter": "app",
+                }
+            },
+            "loggers": {
+                "app": {
+                    "level": level,
+                    "handlers": ["app_stderr"],
+                    "propagate": False,
+                }
+            },
+        }
+    )
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 # How long shutdown waits for in-flight builds before cancelling them.
@@ -35,7 +91,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Best-effort disk hygiene: prune stale ephemeral preview images so
     # per-SHA builds do not accrete forever. Daemon absence is fine here.
     try:
-        removed = await DockerService().sweep_stale_images()
+        removed = await DockerService().sweep_stale_images(
+            max_age_days=get_settings().image_retention_days
+        )
         if removed:
             logger.info(
                 "Startup sweep removed %d stale preview image(s)", len(removed)

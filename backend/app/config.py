@@ -34,6 +34,19 @@ class Settings(BaseSettings):
     # must stay off in production.
     debug: bool = False
 
+    # Application log level / format ("text" or "json") for the ``app``
+    # logger hierarchy (uvicorn only configures its own loggers).
+    log_level: str = "INFO"
+    log_format: str = "text"
+
+    # Preview images older than this are pruned at startup.
+    image_retention_days: int = Field(
+        default=3,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_IMAGE_RETENTION_DAYS", "IMAGE_RETENTION_DAYS"
+        ),
+    )
+
     database_url: str = "postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral"
 
     github_app_id: str = ""

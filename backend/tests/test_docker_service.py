@@ -229,6 +229,7 @@ class TestStopContainer:
         """Should stop and remove the container."""
         mock_client = MagicMock()
         mock_container = MagicMock()
+        mock_container.labels = {"ephemeral.preview": "true"}
         mock_client.containers.get.return_value = mock_container
 
         service = DockerService(settings=settings)

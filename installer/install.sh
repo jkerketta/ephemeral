@@ -181,6 +181,24 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   cp "${REPO_DIR}/.env.example" "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
   ok "Created ${ENV_FILE} from .env.example"
+  # Fresh install: generate a random Postgres password (never echoed).
+  generate_secret() {
+    if command -v openssl >/dev/null 2>&1; then
+      openssl rand -hex 24
+    elif command -v xxd >/dev/null 2>&1; then
+      head -c 24 /dev/urandom | xxd -p -c 48
+    else
+      head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'
+    fi
+  }
+  PG_PASSWORD="$(generate_secret)"
+  if [[ -n "${PG_PASSWORD}" ]]; then
+    upsert_env_values "${ENV_FILE}" "POSTGRES_PASSWORD=${PG_PASSWORD}"
+    ok "Generated POSTGRES_PASSWORD (value not displayed)"
+  else
+    warn "Could not generate POSTGRES_PASSWORD; compose will use its default."
+  fi
+  unset PG_PASSWORD
 else
   ok "Using existing ${ENV_FILE}"
 fi

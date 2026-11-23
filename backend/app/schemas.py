@@ -74,3 +74,9 @@ class WebhookEvent(BaseModel):
     branch: str | None = None
     commit_sha: str | None = None
     installation_id: int | None = None
+    # installation / installation_repositories events only.
+    # ``repositories`` is None when the payload carried no list (as
+    # opposed to an empty one); for installation_repositories it holds
+    # ``repositories_removed``.
+    account_login: str | None = None
+    repositories: list[str] | None = None

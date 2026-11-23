@@ -8,6 +8,7 @@ for dynamic routing, and cleanup of expired environments.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import posixpath
@@ -85,15 +86,34 @@ WEB_LABEL_VALUE = "true"
 HARDEN_LABEL_KEY = "ephemeral.harden"
 
 
+DNS_LABEL_MAX = 63
+
+
+def preview_host_label(pr_number: int, scope: str | None = None) -> str:
+    """First DNS label of a preview hostname: ``pr-<n>[-<scope>]``.
+
+    Always lowercase and at most 63 chars (RFC 1035 label limit). A
+    label that would overflow (only possible for an oversized caller-
+    supplied scope) is shortened deterministically, keeping a hash of
+    the full label so distinct inputs stay distinct.
+    """
+    label = f"pr-{pr_number}-{scope}" if scope else f"pr-{pr_number}"
+    label = label.lower()
+    if len(label) > DNS_LABEL_MAX:
+        digest = hashlib.sha1(  # noqa: S324 - naming hash, not security
+            label.encode("utf-8")
+        ).hexdigest()[:6]
+        label = f"{label[: DNS_LABEL_MAX - 7].rstrip('-')}-{digest}"
+    return label
+
+
 def preview_hostname(pr_number: int, domain: str, scope: str | None = None) -> str:
     """Build the preview hostname for a PR.
 
-    ``scope`` (a sanitized repo name) keeps hostnames unique per
-    (repo, PR) — PR numbers are only unique per repository.
+    ``scope`` (``github.preview_scope(owner/repo)``) keeps hostnames
+    unique per (repo, PR) — PR numbers are only unique per repository.
     """
-    if scope:
-        return f"pr-{pr_number}-{scope}.{domain}"
-    return f"pr-{pr_number}.{domain}"
+    return f"{preview_host_label(pr_number, scope)}.{domain}"
 
 
 def traefik_labels(
@@ -101,18 +121,29 @@ def traefik_labels(
     domain: str,
     port: int,
     scope: str | None = None,
+    repo_full_name: str | None = None,
 ) -> dict[str, str]:
-    """Build the per-preview Traefik label set for a preview environment.
+    """Build the per-preview label set (Traefik routing + ownership).
 
     Router/service names and Host rules are namespaced with ``scope`` so
     concurrent previews of different repos can never collide in Traefik.
+    ``ephemeral.managed``/``ephemeral.repo``/``ephemeral.pr`` are the
+    ownership labels teardown uses to find previews without a DB row.
     """
     router = (
-        f"preview-{scope}-{pr_number}" if scope else f"preview-{pr_number}"
+        f"preview-{scope}-{pr_number}".lower()
+        if scope
+        else f"preview-{pr_number}"
     )
-    return {
+    labels = {
+        "ephemeral.managed": "true",
         "ephemeral.preview": "true",
         "ephemeral.pr": str(pr_number),
+    }
+    if repo_full_name:
+        labels["ephemeral.repo"] = repo_full_name.strip().lower()
+    return {
+        **labels,
         "traefik.enable": "true",
         f"traefik.http.routers.{router}.rule": (
             f"Host(`{preview_hostname(pr_number, domain, scope)}`)"
@@ -1527,6 +1558,7 @@ class DockerService:
         image_tag: str | None = None,
         preview_url: str | None = None,
         stack: bool = False,
+        status: str = "running",
     ) -> PreviewEnvironment:
         """Save a new preview environment record to the database."""
         record = PreviewEnvironment(
@@ -1538,7 +1570,7 @@ class DockerService:
             image_tag=image_tag,
             url=preview_url,
             stack=stack,
-            status="running",
+            status=status,
         )
         self._db.add(record)
         await self._db.flush()
@@ -1595,6 +1627,133 @@ class DockerService:
             logger.info(
                 "Deleted DB record for preview pr=%d repo=%s", pr_number, repo
             )
+
+    async def upsert_preview_record(
+        self,
+        pr_number: int,
+        repo: str,
+        *,
+        branch: str,
+        commit_sha: str,
+        status: str,
+        container_id: str | None = None,
+        image_tag: str | None = None,
+        preview_url: str | None = None,
+        stack: bool = False,
+    ) -> PreviewEnvironment:
+        """Create the (repo, pr) row or overwrite the existing one.
+
+        (repository, pr_number) is unique, so a create attempt reuses the
+        row left by an earlier attempt (``failed``/stale ``building``)
+        instead of inserting a duplicate.
+        """
+        record = await self.get_preview_by_pr(pr_number, repo)
+        if record is None:
+            return await self.create_preview_record(
+                pr_number=pr_number,
+                repo=repo,
+                branch=branch,
+                commit_sha=commit_sha,
+                container_id=container_id,
+                image_tag=image_tag,
+                preview_url=preview_url,
+                stack=stack,
+                status=status,
+            )
+        record.branch = branch
+        record.commit_sha = commit_sha
+        record.status = status
+        record.container_id = container_id
+        record.image_tag = image_tag
+        record.url = preview_url
+        record.stack = stack
+        await self._db.flush()
+        logger.info(
+            "Updated DB record for preview pr=%d repo=%s status=%s",
+            pr_number,
+            repo,
+            status,
+        )
+        return record
+
+    async def list_preview_records(self) -> list[PreviewEnvironment]:
+        """Return every tracked preview row (small table; callers filter)."""
+        result = await self._db.execute(select(PreviewEnvironment))
+        return list(result.scalars().all())
+
+    def _labeled_preview_containers(self, repo_full_name: str, *extra: str) -> list[Any]:
+        """Containers (running or not) carrying Ephemeral ownership labels
+        for ``repo_full_name``. Runs in thread pool."""
+        client = self._get_client()
+        filters = [
+            "ephemeral.managed=true",
+            f"ephemeral.repo={repo_full_name.strip().lower()}",
+            *extra,
+        ]
+        try:
+            return client.containers.list(all=True, filters={"label": filters})
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to list labeled previews: {exc}"
+            ) from exc
+
+    async def remove_labeled_previews(
+        self, repo_full_name: str, pr_number: int
+    ) -> int:
+        """Stop/remove every container labeled as this (repo, PR)'s preview.
+
+        Teardown fallback when no DB row exists (e.g. the row was lost to a
+        crash or a failed commit): containers are matched on
+        ``ephemeral.managed=true`` + ``ephemeral.repo`` + ``ephemeral.pr``,
+        never on name, so another repo's preview can never be touched.
+        Returns the number of containers removed; per-container failures
+        are logged and skipped.
+        """
+
+        def _remove() -> int:
+            removed = 0
+            for container in self._labeled_preview_containers(
+                repo_full_name, f"ephemeral.pr={pr_number}"
+            ):
+                try:
+                    self._stop_container_sync(container.id)
+                    removed += 1
+                except DockerServiceError:
+                    logger.warning(
+                        "Failed to remove labeled preview container %s "
+                        "(repo=%s pr=%d)",
+                        str(container.id)[:12],
+                        repo_full_name,
+                        pr_number,
+                        exc_info=True,
+                    )
+            if removed:
+                logger.info(
+                    "Removed %d labeled preview container(s) for repo=%s pr=%d",
+                    removed,
+                    repo_full_name,
+                    pr_number,
+                )
+            return removed
+
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), _remove
+        )
+
+    async def labeled_pr_numbers(self, repo_full_name: str) -> set[int]:
+        """PR numbers that have labeled preview containers for a repo."""
+
+        def _collect() -> set[int]:
+            numbers: set[int] = set()
+            for container in self._labeled_preview_containers(repo_full_name):
+                raw = (container.labels or {}).get("ephemeral.pr", "")
+                if raw.isdigit():
+                    numbers.add(int(raw))
+            return numbers
+
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), _collect
+        )
 
 
 def _safe_tag(value: str) -> str:

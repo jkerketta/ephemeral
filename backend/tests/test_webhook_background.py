@@ -42,7 +42,11 @@ def _pr_payload(pr: int = 42) -> bytes:
             "action": "opened",
             "pull_request": {
                 "number": pr,
-                "head": {"ref": "main", "sha": "abc"},
+                "head": {
+                    "ref": "main",
+                    "sha": "abc",
+                    "repo": {"full_name": "o/r"},
+                },
             },
             "repository": {"full_name": "o/r"},
             "installation": {"id": 7},

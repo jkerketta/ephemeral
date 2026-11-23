@@ -83,6 +83,11 @@ async def init_db(
 _LATE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("image_tag", "ALTER TABLE preview_environments ADD COLUMN image_tag VARCHAR(128)"),
     ("stack", "ALTER TABLE preview_environments ADD COLUMN stack BOOLEAN NOT NULL DEFAULT FALSE"),
+    ("served_sha", "ALTER TABLE preview_environments ADD COLUMN served_sha VARCHAR(40)"),
+    ("failure_reason", "ALTER TABLE preview_environments ADD COLUMN failure_reason TEXT"),
+    ("log_tail", "ALTER TABLE preview_environments ADD COLUMN log_tail TEXT"),
+    ("comment_id", "ALTER TABLE preview_environments ADD COLUMN comment_id BIGINT"),
+    ("deployment_id", "ALTER TABLE preview_environments ADD COLUMN deployment_id BIGINT"),
 )
 
 

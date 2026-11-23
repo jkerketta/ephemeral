@@ -89,6 +89,83 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- V2 Phase B (plan §1.6, §1.8, §1.9, §1.13) ---------------------
+    # Ingress mode decides preview URL scheme and Traefik router labels:
+    # "local" (http, web entrypoint), "cloudflare-tunnel" (https at the
+    # edge, web entrypoint behind cloudflared), "acme" (Traefik TLS on
+    # websecure with the "le" certresolver).
+    ingress: str = Field(
+        default="local",
+        validation_alias=AliasChoices("EPHEMERAL_INGRESS", "INGRESS"),
+    )
+    acme_email: str = ""
+    # Optional Traefik basicauth users string ("user:$apr1$...") applied to
+    # every preview router; empty disables preview auth.
+    preview_basic_auth: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "EPHEMERAL_PREVIEW_BASIC_AUTH", "PREVIEW_BASIC_AUTH"
+        ),
+    )
+
+    # Trust policy (§1.6).
+    allowed_owners: str = Field(
+        default="",
+        validation_alias=AliasChoices("EPHEMERAL_ALLOWED_OWNERS", "ALLOWED_OWNERS"),
+    )
+    allowed_repos: str = Field(
+        default="",
+        validation_alias=AliasChoices("EPHEMERAL_ALLOWED_REPOS", "ALLOWED_REPOS"),
+    )
+    fork_prs: str = Field(
+        default="label",
+        validation_alias=AliasChoices("EPHEMERAL_FORK_PRS", "FORK_PRS"),
+    )
+    fork_label: str = Field(
+        default="ephemeral:preview",
+        validation_alias=AliasChoices("EPHEMERAL_FORK_LABEL", "FORK_LABEL"),
+    )
+    skip_drafts: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EPHEMERAL_SKIP_DRAFTS", "SKIP_DRAFTS"),
+    )
+
+    # Per-container preview limits, injected via the override file (§1.8).
+    preview_memory: str = Field(
+        default="512m",
+        validation_alias=AliasChoices("EPHEMERAL_PREVIEW_MEMORY", "PREVIEW_MEMORY"),
+    )
+    preview_cpus: str = Field(
+        default="0.5",
+        validation_alias=AliasChoices("EPHEMERAL_PREVIEW_CPUS", "PREVIEW_CPUS"),
+    )
+    preview_pids: int = Field(
+        default=256,
+        validation_alias=AliasChoices("EPHEMERAL_PREVIEW_PIDS", "PREVIEW_PIDS"),
+    )
+    # Seconds allowed for `up --wait` + HTTP readiness probe.
+    preview_ready_timeout: int = Field(
+        default=180,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_PREVIEW_READY_TIMEOUT", "PREVIEW_READY_TIMEOUT"
+        ),
+    )
+    # Internal Traefik address the backend uses for the readiness probe.
+    traefik_internal_url: str = "http://traefik:80"
+
+    @property
+    def preview_domain(self) -> str:
+        """Base domain for preview hostnames (alias of TRAEFIK_DOMAIN)."""
+        return self.traefik_domain
+
+    @property
+    def allowed_owners_set(self) -> frozenset[str]:
+        return parse_repo_list(self.allowed_owners)
+
+    @property
+    def allowed_repos_set(self) -> frozenset[str]:
+        return parse_repo_list(self.allowed_repos)
+
     @property
     def harden_optout_repos_set(self) -> frozenset[str]:
         return parse_repo_list(self.harden_optout_repos)

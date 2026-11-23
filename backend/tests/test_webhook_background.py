@@ -164,24 +164,35 @@ class TestBackgroundSerialization:
         order: list[str] = []
 
         def make_docker() -> MagicMock:
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            from pipeline_helpers import web_model
+
             docker = MagicMock()
             docker._db = MagicMock()
+            docker._db.commit = AsyncMock()
             docker.get_preview_by_pr = AsyncMock(return_value=None)
-            docker.clone_repo = AsyncMock(return_value="/tmp/repo")
-            docker.get_compose_file = MagicMock(return_value=None)
-            docker.get_compose_file.__name__ = "get_compose_file"
+            docker.create_preview_record = AsyncMock(
+                side_effect=lambda **kw: SimpleNamespace(
+                    id="row", served_sha=None, url=None, container_id=None,
+                    **kw,
+                )
+            )
+            docker.fetch_pr_head = AsyncMock(return_value=Path("/tmp/repo"))
+            docker.prepare_compose = AsyncMock(
+                return_value=(Path("/tmp/repo/compose.yaml"), web_model())
+            )
 
-            async def slow_build(*args: object, **kwargs: object) -> str:
+            async def slow_build(*args: object, **kwargs: object) -> None:
                 order.append("start")
                 await asyncio.sleep(0.05)
                 order.append("end")
-                return "ephemeral-preview:abc123"
 
-            docker.build_image = AsyncMock(side_effect=slow_build)
+            docker.compose_build = AsyncMock(side_effect=slow_build)
             docker._ensure_network = AsyncMock()
-            docker.start_container = AsyncMock(return_value="container-1")
-            docker.upsert_preview_record = AsyncMock()
-            docker._db.commit = AsyncMock()
+            docker.compose_up_wait = AsyncMock()
+            docker.wait_ready = AsyncMock()
             return docker
 
         settings = Settings(
@@ -189,6 +200,7 @@ class TestBackgroundSerialization:
             github_webhook_secret="test-secret-for-hmac",
         )
         service = GitHubService(settings)
+        service._get_token_for_repo = AsyncMock(return_value=("tok", 1))  # type: ignore[method-assign]
         dockers: list[MagicMock] = []
         original_docker = webhook.DockerService
 

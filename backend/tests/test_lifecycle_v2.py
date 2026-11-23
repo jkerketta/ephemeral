@@ -27,6 +27,8 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from pipeline_helpers import wire_pipeline
+
 from app.config import Settings
 from app.database import init_db
 from app.models import PreviewEnvironment
@@ -67,13 +69,8 @@ async def _rows(sessions: async_sessionmaker[AsyncSession]) -> list[PreviewEnvir
         return list(result.scalars().all())
 
 
-def _wire_single_image(docker: DockerService, tmp_path: Path) -> None:
-    docker.clone_repo = AsyncMock(return_value=tmp_path)  # type: ignore[method-assign]
-    docker.get_compose_file = MagicMock(return_value=None)  # type: ignore[method-assign]
-    docker.build_image = AsyncMock(return_value="ephemeral-preview:sha1")  # type: ignore[method-assign]
-    docker._ensure_network = AsyncMock()  # type: ignore[method-assign]
-    docker.start_container = AsyncMock(return_value="cid-0123456789ab")  # type: ignore[method-assign]
-    docker.stop_container = AsyncMock()  # type: ignore[method-assign]
+def _wire(service: GitHubService, docker: DockerService, tmp_path: Path) -> None:
+    wire_pipeline(service, docker, tmp_path)
 
 
 class TestPersistBeforeNotify:
@@ -88,7 +85,7 @@ class TestPersistBeforeNotify:
         service = GitHubService(settings)
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
-            _wire_single_image(docker, tmp_path)
+            _wire(service, docker, tmp_path)
             with (
                 patch.object(
                     service,
@@ -100,7 +97,7 @@ class TestPersistBeforeNotify:
                     "post_pr_comment",
                     AsyncMock(side_effect=RuntimeError("github unreachable")),
                 ),
-                caplog.at_level(logging.WARNING, logger="app.services.github"),
+                caplog.at_level(logging.WARNING, logger="app.services"),
             ):
                 result = await service.create_preview(
                     "owner", "repo", 42, "main", "sha1", docker_service=docker
@@ -108,41 +105,45 @@ class TestPersistBeforeNotify:
             # No commit by the caller: the record must already be durable.
 
         assert result["status"] == "created"
-        docker.stop_container.assert_not_called()  # never unwound
+        docker.compose_down.assert_not_called()  # never unwound
         rows = await _rows(sessions)
         assert len(rows) == 1
-        assert rows[0].status == "running"
-        assert rows[0].container_id == "cid-0123456789ab"
-        assert rows[0].image_tag == "ephemeral-preview:sha1"
-        assert rows[0].url.startswith("https://pr-42-owner-repo-")
+        row = rows[0]
+        assert (row.status, row.served_sha, row.stack) == ("running", "sha1", True)
+        assert row.container_id is None and row.image_tag is None
+        assert row.url.startswith("http://pr-42-owner-repo-")
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 2
         assert all(r.exc_info for r in warnings)
 
     @pytest.mark.asyncio
-    async def test_record_committed_before_first_notification(
+    async def test_record_committed_before_ready_notification(
         self,
         settings: Settings,
         sessions: async_sessionmaker[AsyncSession],
         tmp_path: Path,
     ) -> None:
         service = GitHubService(settings)
-        seen: list[str] = []
+        seen: dict[str, list[str]] = {"building": [], "ready": []}
 
-        async def status_probe(*args: object, **kwargs: object) -> None:
-            seen.extend(r.status for r in await _rows(sessions))
+        class Probe:
+            async def building(self, ctx: object) -> None:
+                seen["building"].extend(r.status for r in await _rows(sessions))
 
+            async def ready(self, ctx: object, url: str, duration_s: float | None = None) -> None:
+                seen["ready"].extend(r.status for r in await _rows(sessions))
+                ctx.record.comment_id = 77  # type: ignore[attr-defined]
+
+        service.notifier = Probe()  # type: ignore[assignment]
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
-            _wire_single_image(docker, tmp_path)
-            with (
-                patch.object(service, "create_commit_status", status_probe),
-                patch.object(service, "post_pr_comment", AsyncMock()),
-            ):
-                await service.create_preview(
-                    "owner", "repo", 42, "main", "sha1", docker_service=docker
-                )
-        assert seen == ["running"]
+            _wire(service, docker, tmp_path)
+            await service.create_preview(
+                "owner", "repo", 42, "main", "sha1", docker_service=docker
+            )
+        assert seen == {"building": ["building"], "ready": ["running"]}
+        # Whatever the notifier stored on the record is committed too.
+        assert (await _rows(sessions))[0].comment_id == 77
 
     @pytest.mark.asyncio
     async def test_building_row_committed_before_provisioning(
@@ -156,20 +157,16 @@ class TestPersistBeforeNotify:
 
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
-            _wire_single_image(docker, tmp_path)
+            _wire(service, docker, tmp_path)
 
-            async def clone_probe(*args: object) -> Path:
+            async def fetch_probe(*args: object, **kwargs: object) -> Path:
                 seen.extend((r.status, r.branch) for r in await _rows(sessions))
                 return tmp_path
 
-            docker.clone_repo = clone_probe  # type: ignore[method-assign]
-            with (
-                patch.object(service, "create_commit_status", AsyncMock()),
-                patch.object(service, "post_pr_comment", AsyncMock()),
-            ):
-                await service.create_preview(
-                    "owner", "repo", 42, "feat", "sha1", docker_service=docker
-                )
+            docker.fetch_pr_head = fetch_probe  # type: ignore[method-assign]
+            await service.create_preview(
+                "owner", "repo", 42, "feat", "sha1", docker_service=docker
+            )
         assert seen == [("building", "feat")]
 
 
@@ -184,9 +181,9 @@ class TestFailedIsPersisted:
         service = GitHubService(settings)
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
-            _wire_single_image(docker, tmp_path)
-            docker.build_image = AsyncMock(  # type: ignore[method-assign]
-                side_effect=DockerServiceError("build broke")
+            _wire(service, docker, tmp_path)
+            docker.compose_build = AsyncMock(  # type: ignore[method-assign]
+                side_effect=DockerServiceError("build broke", output=b"step 3 failed\n")
             )
             with (
                 patch.object(
@@ -206,49 +203,39 @@ class TestFailedIsPersisted:
         assert failed["status"] == "failed"
         rows = await _rows(sessions)
         assert [(r.status, r.commit_sha) for r in rows] == [("failed", "sha1")]
+        assert rows[0].failure_reason == "build broke"
+        assert rows[0].log_tail == "step 3 failed"
         first_id = rows[0].id
 
-        # Retry with a new commit: same row, now running.
+        # Retry with a new commit: same row, now running, failure cleared.
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
-            _wire_single_image(docker, tmp_path)
-            with (
-                patch.object(service, "create_commit_status", AsyncMock()),
-                patch.object(service, "post_pr_comment", AsyncMock()),
-            ):
-                ok = await service.create_preview(
-                    "owner", "repo", 42, "main", "sha2", docker_service=docker
-                )
+            _wire(service, docker, tmp_path)
+            ok = await service.create_preview(
+                "owner", "repo", 42, "main", "sha2", docker_service=docker
+            )
         assert ok["status"] == "created"
         rows = await _rows(sessions)
-        assert [(r.id, r.status, r.commit_sha) for r in rows] == [
-            (first_id, "running", "sha2")
+        assert [(r.id, r.status, r.commit_sha, r.served_sha) for r in rows] == [
+            (first_id, "running", "sha2", "sha2")
         ]
+        assert rows[0].failure_reason is None and rows[0].log_tail is None
 
     @pytest.mark.asyncio
-    async def test_unexpected_persist_error_removes_single_container(
+    async def test_unexpected_error_cleans_half_stack_and_raises(
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = GitHubService(settings)
         docker = MagicMock()
-        docker._db = MagicMock()
-        docker._db.commit = AsyncMock()
-        docker.get_preview_by_pr = AsyncMock(return_value=None)
-        docker.upsert_preview_record = AsyncMock(
-            side_effect=[None, RuntimeError("db gone")]
-        )
-        docker.clone_repo = AsyncMock(return_value=tmp_path)
-        docker.get_compose_file = MagicMock(return_value=None)
-        docker.build_image = AsyncMock(return_value="img")
-        docker._ensure_network = AsyncMock()
-        docker.start_container = AsyncMock(return_value="cid-0123456789ab")
-        docker.stop_container = AsyncMock(side_effect=DockerServiceError("x"))
+        docker._db = None
+        wire_pipeline(service, docker, tmp_path)
+        docker.compose_up_wait = AsyncMock(side_effect=RuntimeError("boom"))
 
-        with pytest.raises(RuntimeError, match="db gone"):
+        with pytest.raises(RuntimeError, match="boom"):
             await service.create_preview(
                 "owner", "repo", 42, "main", "sha1", docker_service=docker
             )
-        docker.stop_container.assert_awaited_once_with("cid-0123456789ab")
+        docker.compose_down.assert_called_once_with(_stack_project(REPO, 42))
 
 
 class TestUniqueness:
@@ -401,22 +388,28 @@ class TestLabeledCleanup:
     async def test_remove_labeled_previews_filters_and_counts(
         self, settings: Settings
     ) -> None:
+        owned = {
+            "ephemeral.managed": "true",
+            "ephemeral.repo": "owner/repo",
+            "ephemeral.pr": "42",
+        }
+        ok, stuck, foreign = MagicMock(), MagicMock(), MagicMock()
+        ok.id, ok.labels = "aaa", dict(owned)
+        stuck.id, stuck.labels = "bbb", dict(owned)
+        stuck.stop.side_effect = DockerException("stuck")
+        # Daemon filter is the first line; local re-check is the second.
+        foreign.id, foreign.labels = "ccc", {**owned, "ephemeral.pr": "43"}
         client = MagicMock()
-        client.containers.list.return_value = [
-            _container("aaa", {}),
-            _container("bbb", {}),
-        ]
+        client.containers.list.return_value = [ok, stuck, foreign]
         service = DockerService(settings=settings)
         service._client = client
 
-        def stop(cid: str) -> None:
-            if cid == "bbb":
-                raise DockerServiceError("stuck")
-
-        with patch.object(service, "_stop_container_sync", side_effect=stop):
-            removed = await service.remove_labeled_previews("Owner/Repo", 42)
+        removed = await service.remove_labeled_previews("Owner/Repo", 42)
 
         assert removed == 1
+        ok.remove.assert_called_once_with(force=True, v=True)
+        foreign.stop.assert_not_called()
+        foreign.remove.assert_not_called()
         client.containers.list.assert_called_once_with(
             all=True,
             filters={
@@ -427,6 +420,24 @@ class TestLabeledCleanup:
                 ]
             },
         )
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_vanished_container(self, settings: Settings) -> None:
+        from docker.errors import NotFound
+
+        gone = MagicMock()
+        gone.id = "ddd"
+        gone.labels = {
+            "ephemeral.managed": "true",
+            "ephemeral.repo": "owner/repo",
+            "ephemeral.pr": "1",
+        }
+        gone.stop.side_effect = NotFound("gone")
+        client = MagicMock()
+        client.containers.list.return_value = [gone]
+        service = DockerService(settings=settings)
+        service._client = client
+        assert await service.remove_labeled_previews(REPO, 1) == 0
 
     @pytest.mark.asyncio
     async def test_remove_labeled_previews_none_found(

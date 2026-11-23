@@ -75,7 +75,17 @@ def test_subprocess_env_defaults_path(
     assert _subprocess_env(settings)["PATH"].startswith("/usr/local/sbin")
 
 
-def test_compose_up_and_down_pass_minimal_env(
+SHA = "a" * 40
+
+
+def _assert_minimal_git(env: dict[str, str], settings: Settings, home: Path) -> None:
+    """git env = the minimal env + system-config off (+ env-only auth)."""
+    extra = {"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    _assert_minimal({k: v for k, v in env.items() if k not in extra}, settings, home)
+
+
+def test_compose_steps_pass_minimal_env(
     settings: Settings, tmp_path: Path, _secret_env: Path
 ) -> None:
     compose_file = tmp_path / "compose.yaml"
@@ -86,59 +96,59 @@ def test_compose_up_and_down_pass_minimal_env(
     service = DockerService(settings=settings)
     with patch(
         "app.services.docker.subprocess.run",
-        return_value=MagicMock(returncode=0, stdout=b"c1\n", stderr=b""),
+        return_value=MagicMock(returncode=0, stdout=b"{}", stderr=b""),
     ) as m:
-        service.compose_up(
-            "proj", tmp_path, compose_file, repo_full_name="a/b"
-        )
+        service.normalize_compose("proj", compose_file, tmp_path)
+        service._compose_build_sync("proj", [compose_file], tmp_path, None)
+        service._compose_up_sync("proj", [compose_file], tmp_path, None)
         service.compose_down("proj")
-    assert m.call_count == 3  # up, ps, down
+    assert m.call_count == 4  # config, build, up, down
     for call in m.call_args_list:
         _assert_minimal(call.kwargs["env"], settings, _secret_env)
 
 
-def test_clone_passes_minimal_env(
+def test_fetch_passes_minimal_env(
     settings: Settings, tmp_path: Path, _secret_env: Path
 ) -> None:
     service = DockerService(settings=settings)
     dest = tmp_path / "repo"
-    with patch("app.services.docker.subprocess.run") as m:
-        assert (
-            service._clone_repo_sync(
-                "https://github.com/o/r.git", "main", "abc123", dest
-            )
-            == dest
-        )
-    clone_cmd, checkout_cmd = (c.args[0] for c in m.call_args_list)
-    assert clone_cmd == [
-        "git", "clone", "--depth", "1", "--branch=main", "--",
-        "https://github.com/o/r.git", str(dest),
+    with patch(
+        "app.services.docker.subprocess.run",
+        return_value=MagicMock(returncode=0, stdout=f"{SHA}\n".encode(), stderr=b""),
+    ) as m:
+        assert service._fetch_pr_head_sync("o", "r", 3, SHA, dest) == dest
+    init, fetch, rev_parse, checkout = (c.args[0] for c in m.call_args_list)
+    assert init == ["git", "init", "-q", str(dest)]
+    assert fetch == [
+        "git", "-C", str(dest), "fetch", "--depth=1", "--no-tags",
+        "https://github.com/o/r.git", "+refs/pull/3/head:refs/ephemeral/pr",
     ]
-    assert checkout_cmd == [
-        "git", "-C", str(dest), "checkout", "--detach", "abc123",
-    ]
+    assert rev_parse[-2:] == ["rev-parse", "refs/ephemeral/pr"]
+    assert checkout[-2:] == ["--detach", "refs/ephemeral/pr"]
     for call in m.call_args_list:
-        _assert_minimal(call.kwargs["env"], settings, _secret_env)
+        _assert_minimal_git(call.kwargs["env"], settings, _secret_env)
 
 
 @pytest.mark.parametrize(
-    ("branch", "sha"), [("--upload-pack=x", "abc"), ("main", "-x")]
+    ("owner", "sha", "match"),
+    [("o", "-x", "must not start"), ("-o", SHA, "invalid repository"),
+     ("o", "", "no head SHA")],
 )
-def test_clone_refuses_option_like_refs(
-    settings: Settings, tmp_path: Path, branch: str, sha: str
+def test_fetch_refuses_option_like_input(
+    settings: Settings, tmp_path: Path, owner: str, sha: str, match: str
 ) -> None:
     service = DockerService(settings=settings)
     with patch("app.services.docker.subprocess.run") as m:
-        with pytest.raises(DockerServiceError, match="must not start"):
-            service._clone_repo_sync("u", branch, sha, tmp_path / "r")
+        with pytest.raises(DockerServiceError, match=match):
+            service._fetch_pr_head_sync(owner, "r", 1, sha, tmp_path / "r")
     m.assert_not_called()
 
 
 @pytest.mark.parametrize(
     ("error", "match"),
     [
-        (subprocess.TimeoutExpired(cmd=["git"], timeout=300), "timed out"),
-        (OSError("git not found"), "git not found"),
+        (subprocess.TimeoutExpired(cmd=["git"], timeout=120), "timed out"),
+        (OSError("git not found tok123"), "git not found"),
         (
             subprocess.CalledProcessError(
                 128,
@@ -149,19 +159,24 @@ def test_clone_refuses_option_like_refs(
         ),
     ],
 )
-def test_clone_errors_are_wrapped(
+def test_fetch_errors_are_wrapped(
     settings: Settings, tmp_path: Path, error: Exception, match: str
 ) -> None:
     service = DockerService(settings=settings)
     with patch("app.services.docker.subprocess.run", side_effect=error):
         with pytest.raises(DockerServiceError, match=match) as exc_info:
-            service._clone_repo_sync("u", "main", "abc", tmp_path / "r")
+            service._fetch_pr_head_sync(
+                "o", "r", 1, SHA, tmp_path / "r", token="tok123"
+            )
     assert "tok123" not in str(exc_info.value)
 
 
 def _stub_binary(bin_dir: Path, name: str, dump: Path) -> None:
     script = bin_dir / name
-    script.write_text(f'#!/bin/sh\nenv >> "{dump}"\necho "--" >> "{dump}"\n')
+    script.write_text(
+        f'#!/bin/sh\nenv >> "{dump}"\necho "--" >> "{dump}"\n'
+        f'case "$*" in *rev-parse*) echo {SHA} ;; *config*) echo "{{}}" ;; esac\n'
+    )
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
 
 
@@ -191,12 +206,14 @@ def test_real_child_processes_never_see_secrets(
     compose_file = tmp_path / "compose.yaml"
     compose_file.write_text("services:\n  web:\n    image: alpine\n")
     service = DockerService(settings=settings)
-    service._clone_repo_sync("https://example.invalid/r.git", "main", "abc", tmp_path / "r")
-    service.compose_up("proj", tmp_path, compose_file, repo_full_name="a/b")
+    service._fetch_pr_head_sync("o", "r", 1, SHA, tmp_path / "r", token="tok")
+    service.normalize_compose("proj", compose_file, tmp_path)
+    service._compose_build_sync("proj", [compose_file], tmp_path, None)
+    service._compose_up_sync("proj", [compose_file], tmp_path, None)
     service.compose_down("proj")
 
     envs = _dumped_envs(dump)
-    assert len(envs) == 5  # clone, checkout, up, ps, down
+    assert len(envs) == 8  # init, fetch, rev-parse, checkout, config, build, up, down
     for env in envs:
         assert SENTINEL not in "".join(env.values())
         assert "GITHUB_WEBHOOK_SECRET" not in env

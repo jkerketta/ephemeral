@@ -54,7 +54,11 @@ class TestSanitizeProcessOutput:
 
 class TestComposeErrorsAreSanitized:
     @pytest.mark.asyncio
-    async def test_compose_up_error_has_no_hostile_bytes(self) -> None:
+    async def test_compose_build_error_has_no_hostile_bytes(self) -> None:
+        """The message stays short; raw output only feeds the sanitized
+        PR log tail."""
+        from app.services.docker import sanitize_log_tail
+
         service = DockerService()
         hostile = b"\x1b[31m" + b"MUST NOT LEAK " * 500 + b"\x1b[0m"
         with patch(
@@ -62,10 +66,12 @@ class TestComposeErrorsAreSanitized:
             side_effect=_raise_called_process_error(hostile),
         ):
             with pytest.raises(DockerServiceError) as excinfo:
-                service.compose_up("proj", MagicMock())
+                service._compose_build_sync("proj", [], MagicMock(), None)
         message = str(excinfo.value)
         assert "\x1b" not in message
         assert len(message) < 3000
+        tail = sanitize_log_tail(excinfo.value.output)
+        assert "\x1b" not in tail and len(tail.encode()) <= 8192
 
     @pytest.mark.asyncio
     async def test_compose_down_error_is_sanitized(self) -> None:

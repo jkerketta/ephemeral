@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     github_app_private_key_path: str = "/app/secrets/github-app.pem"
     github_webhook_secret: str = ""
     github_api_base_url: str = "https://api.github.com"
+    # Git transport base for PR fetches (tests point it at file:// repos).
+    github_git_base_url: str = "https://github.com"
 
     @property
     def secret_configured(self) -> bool:

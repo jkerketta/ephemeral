@@ -47,9 +47,7 @@ class TestDedicatedExecutor:
             "app.services.docker.get_docker_executor",
             return_value=RecordingExecutor(),
         ):
-            await service.clone_repo(
-                "https://github.com/o/r.git", "main", "abc", "/tmp/x"
-            )
+            await service.fetch_pr_head("o", "r", 1, "abc", "/tmp/x")
 
         assert len(submitted) == 1
 

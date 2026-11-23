@@ -11,7 +11,6 @@ from app.services.docker import (
     DockerService,
     DockerServiceError,
     NETWORK_NAME,
-    _safe_tag,
 )
 
 
@@ -23,21 +22,6 @@ def settings() -> Settings:
         github_app_id="12345",
         docker_host="unix:///var/run/docker.sock",
     )
-
-
-class TestSafeTag:
-    """Tests for the _safe_tag helper."""
-
-    def test_removes_special_characters(self) -> None:
-        assert _safe_tag("abc/def:123") == "abcdef123"
-
-    def test_truncates_long_strings(self) -> None:
-        long_sha = "a" * 100
-        result = _safe_tag(long_sha)
-        assert len(result) == 64
-
-    def test_preserves_valid_characters(self) -> None:
-        assert _safe_tag("abc123-def_456.789") == "abc123-def_456.789"
 
 
 class TestDockerServiceClient:
@@ -114,110 +98,16 @@ class TestEnsureNetwork:
         mock_client.networks.create.assert_not_called()
 
 
-class TestBuildImage:
-    """Tests for build_image."""
-
+class TestEnsureNetworkErrors:
     @pytest.mark.asyncio
-    async def test_build_image_success(self, settings: Settings) -> None:
-        """Should build image and return image tag."""
-        mock_client = MagicMock()
-        mock_image = MagicMock()
-        mock_image.tags = ["ephemeral-preview:abc123"]
-        mock_client.images.build.return_value = (mock_image, [{"stream": "Step 1/1"}])
+    async def test_daemon_error_becomes_service_error(self, settings: Settings) -> None:
+        from docker.errors import APIError
 
         service = DockerService(settings=settings)
-        service._client = mock_client
-
-        with patch("app.services.docker.subprocess.run") as mock_run:
-            result = await service.build_image(
-                "https://github.com/test/repo.git", "main", "abc123"
-            )
-
-            assert result == "ephemeral-preview:abc123"
-            clone_cmd = mock_run.call_args_list[0].args[0]
-            assert clone_cmd[:2] == ["git", "clone"]
-
-    @pytest.mark.asyncio
-    async def test_build_image_clone_failure(self, settings: Settings) -> None:
-        """Should raise DockerServiceError on clone failure."""
-        import subprocess
-
-        service = DockerService(settings=settings)
-
-        with patch(
-            "app.services.docker.subprocess.run",
-            side_effect=subprocess.CalledProcessError(
-                128, ["git", "clone"], stderr=b"fatal: not found"
-            ),
-        ):
-            with pytest.raises(DockerServiceError, match="Failed to clone"):
-                await service.build_image(
-                    "https://github.com/test/repo.git", "main", "abc123"
-                )
-
-    @pytest.mark.asyncio
-    async def test_build_image_build_failure(self, settings: Settings) -> None:
-        """Should raise DockerServiceError on Docker build failure."""
-        from docker.errors import DockerException
-
-        mock_client = MagicMock()
-        mock_client.images.build.side_effect = DockerException("Build failed")
-
-        service = DockerService(settings=settings)
-        service._client = mock_client
-
-        with patch("app.services.docker.subprocess.run"):
-            with pytest.raises(DockerServiceError, match="Failed to build"):
-                await service.build_image(
-                    "https://github.com/test/repo.git", "main", "abc123"
-                )
-
-
-class TestStartContainer:
-    """Tests for start_container."""
-
-    @pytest.mark.asyncio
-    async def test_start_container_success(self, settings: Settings) -> None:
-        """Should start container and return container ID."""
-        mock_client = MagicMock()
-        mock_container = MagicMock()
-        mock_container.id = "container-abc-123"
-        mock_client.containers.run.return_value = mock_container
-
-        service = DockerService(settings=settings)
-        service._client = mock_client
-
-        result = await service.start_container(
-            "test-image:latest",
-            "test-container",
-            {"traefik.enable": "true"},
-            pr_number=1,
-        )
-
-        assert result == "container-abc-123"
-        call_kwargs = mock_client.containers.run.call_args
-        assert call_kwargs.kwargs["cap_drop"] == ["ALL"]
-        assert call_kwargs.kwargs["security_opt"] == ["no-new-privileges:true"]
-        assert call_kwargs.kwargs["read_only"] is True
-        assert call_kwargs.kwargs["user"] == "1000:1000"
-        assert call_kwargs.kwargs["pids_limit"] == 100
-        assert "/tmp" in call_kwargs.kwargs["tmpfs"]
-
-    @pytest.mark.asyncio
-    async def test_start_container_failure(self, settings: Settings) -> None:
-        """Should raise DockerServiceError on container start failure."""
-        from docker.errors import DockerException
-
-        mock_client = MagicMock()
-        mock_client.containers.run.side_effect = DockerException("Port conflict")
-
-        service = DockerService(settings=settings)
-        service._client = mock_client
-
-        with pytest.raises(DockerServiceError, match="Failed to start"):
-            await service.start_container(
-                "test-image:latest", "test-container", {}
-            )
+        service._client = MagicMock()
+        service._client.networks.get.side_effect = APIError("daemon broke")
+        with pytest.raises(DockerServiceError, match="Cannot ensure network"):
+            await service._ensure_network()
 
 
 class TestStopContainer:
@@ -404,24 +294,3 @@ class TestDBMethods:
         # Should not raise
         await service.delete_preview_record(99, "owner/repo")
         mock_db.delete.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_build_image_checkout_failure_raises(self, settings: Settings) -> None:
-        """Checkout failure should raise DockerServiceError, not just warn."""
-        import subprocess
-
-        service = DockerService(settings=settings)
-
-        with patch(
-            "app.services.docker.subprocess.run",
-            side_effect=[
-                MagicMock(returncode=0),
-                subprocess.CalledProcessError(
-                    128, ["git", "checkout"], stderr=b"bad revision"
-                ),
-            ],
-        ):
-            with pytest.raises(DockerServiceError, match="Failed to checkout"):
-                await service.build_image(
-                    "https://github.com/test/repo.git", "main", "abc123"
-                )

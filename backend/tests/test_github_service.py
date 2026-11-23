@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pipeline_helpers import TOKEN, wire_pipeline
 
 from app.config import Settings
 from app.services.github import (
@@ -463,79 +465,60 @@ class TestPRComments:
             assert result == comment_data
 
 
-class TestPreviewLifecycleStubs:
-    """Tests for Phase 3 preview lifecycle methods."""
+class TestPreviewLifecycle:
+    """create_preview drives the unified compose pipeline (B2)."""
 
     @pytest.mark.asyncio
-    async def test_create_preview_builds_and_starts_container(
+    async def test_create_preview_runs_pipeline(
         self, settings: Settings, tmp_path: MagicMock
     ) -> None:
-        """create_preview should build image, start container, and post comment."""
         service = GitHubService(settings)
-
         mock_docker = MagicMock()
         mock_docker._db = None
-        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-        mock_docker.has_compose = MagicMock(return_value=False)
-        mock_docker.get_compose_file = MagicMock(return_value=None)
-        mock_docker.get_compose_file.__name__ = "get_compose_file"
-        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
-        mock_docker._ensure_network = AsyncMock()
-        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+        wire_pipeline(service, mock_docker, tmp_path)
 
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            result = await service.create_preview(
-                "owner",
-                "repo",
-                42,
-                "feature/test",
-                "abc123",
-                docker_service=mock_docker,
-            )
+        result = await service.create_preview(
+            "owner", "repo", 42, "feature/test", "abc123",
+            docker_service=mock_docker,
+        )
 
-            assert result["status"] == "created"
-            assert "preview_url" in result
-            assert result["container_id"] == "container-abc-123"
-            mock_docker.build_image.assert_called_once()
-            mock_docker.start_container.assert_called_once()
+        assert result["status"] == "created"
+        assert result["preview_url"].startswith("http://pr-42-owner-repo-")
+        assert result["container_id"] is None
+        mock_docker.fetch_pr_head.assert_awaited_once()
+        assert mock_docker.fetch_pr_head.call_args.kwargs["token"] == TOKEN
+        mock_docker.compose_build.assert_awaited_once()
+        mock_docker.compose_up_wait.assert_awaited_once()
+        mock_docker.wait_ready.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_create_preview_handles_build_failure(
         self, settings: Settings, tmp_path: MagicMock
     ) -> None:
-        """create_preview should handle Docker build errors gracefully."""
         from app.services.docker import DockerServiceError
 
         service = GitHubService(settings)
-
         mock_docker = MagicMock()
         mock_docker._db = None
-        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-        mock_docker.has_compose = MagicMock(return_value=False)
-        mock_docker.get_compose_file = MagicMock(return_value=None)
-        mock_docker.get_compose_file.__name__ = "get_compose_file"
-        mock_docker.build_image = AsyncMock(
+        wire_pipeline(service, mock_docker, tmp_path)
+        mock_docker.compose_build = AsyncMock(
             side_effect=DockerServiceError("Build failed")
         )
+        service.notifier = AsyncMock()
 
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            result = await service.create_preview(
-                "owner", "repo", 42, "main", "abc123", docker_service=mock_docker
-            )
+        result = await service.create_preview(
+            "owner", "repo", 42, "main", "abc123", docker_service=mock_docker
+        )
 
-            assert result["status"] == "failed"
+        assert result["status"] == "failed"
+        mock_docker.compose_up_wait.assert_not_awaited()
+        service.notifier.failed.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_teardown_preview_stops_container(
         self, settings: Settings
     ) -> None:
-        """teardown_preview should stop container and delete DB record."""
+        """Legacy single-image rows are still stopped by container id."""
         service = GitHubService(settings)
 
         mock_record = MagicMock()
@@ -547,6 +530,7 @@ class TestPreviewLifecycleStubs:
         mock_docker.get_preview_by_pr = AsyncMock(return_value=mock_record)
         mock_docker.stop_container = AsyncMock()
         mock_docker.delete_preview_record = AsyncMock()
+        mock_docker.remove_labeled_previews = AsyncMock(return_value=0)
 
         result = await service.teardown_preview(
             "owner", "repo", 42, docker_service=mock_docker
@@ -558,13 +542,14 @@ class TestPreviewLifecycleStubs:
 
     @pytest.mark.asyncio
     async def test_teardown_preview_no_record(self, settings: Settings) -> None:
-        """teardown_preview should handle missing record gracefully."""
         service = GitHubService(settings)
 
         mock_docker = MagicMock()
         mock_docker._db = MagicMock()
         mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
         mock_docker.delete_preview_record = AsyncMock()
+        mock_docker.remove_labeled_previews = AsyncMock(return_value=0)
+        service.notifier = AsyncMock()
 
         result = await service.teardown_preview(
             "owner", "repo", 99, docker_service=mock_docker
@@ -572,54 +557,44 @@ class TestPreviewLifecycleStubs:
 
         assert result["status"] == "torn_down"
         mock_docker.stop_container.assert_not_called()
+        service.notifier.removed.assert_not_awaited()  # nothing existed
+
+    @staticmethod
+    def _capture_overrides(mock_docker: MagicMock) -> list[str]:
+        seen: list[str] = []
+
+        async def build(project, files, cwd, env_file=None):
+            seen.append(Path(files[1]).read_text())
+
+        mock_docker.compose_build = AsyncMock(side_effect=build)
+        return seen
 
     @pytest.mark.asyncio
     async def test_traefik_labels_are_per_pr(
         self, settings: Settings, tmp_path: MagicMock
     ) -> None:
-        """Traefik labels must be namespaced per PR to allow concurrent previews."""
+        """Router labels in the override are namespaced per (repo, PR)."""
         service = GitHubService(settings)
-
         mock_docker = MagicMock()
         mock_docker._db = None
-        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-        mock_docker.has_compose = MagicMock(return_value=False)
-        mock_docker.get_compose_file = MagicMock(return_value=None)
-        mock_docker.get_compose_file.__name__ = "get_compose_file"
-        mock_docker.build_image = AsyncMock(return_value="ephemeral-preview:abc123")
-        mock_docker._ensure_network = AsyncMock()
-        mock_docker.start_container = AsyncMock(return_value="container-abc-123")
+        wire_pipeline(service, mock_docker, tmp_path)
+        seen = self._capture_overrides(mock_docker)
 
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            await service.create_preview(
-                "owner", "repo", 10, "feature/a", "sha10",
-                docker_service=mock_docker,
-            )
-            labels_pr10 = mock_docker.start_container.call_args[0][2]
+        await service.create_preview(
+            "owner", "repo", 10, "feature/a", "sha10", docker_service=mock_docker
+        )
+        await service.create_preview(
+            "owner", "repo", 20, "feature/b", "sha20", docker_service=mock_docker
+        )
 
-            mock_docker.start_container.reset_mock()
-
-            await service.create_preview(
-                "owner", "repo", 20, "feature/b", "sha20",
-                docker_service=mock_docker,
-            )
-            labels_pr20 = mock_docker.start_container.call_args[0][2]
-
-        assert "traefik.http.routers.preview-owner-repo-b0a937-10.rule" in labels_pr10
+        pr10, pr20 = seen
+        assert "traefik.http.routers.preview-owner-repo-b0a937-10.rule" in pr10
         assert (
             "traefik.http.services.preview-owner-repo-b0a937-10.loadbalancer.server.port"
-            in labels_pr10
+            in pr10
         )
-        assert "traefik.http.routers.preview-owner-repo-b0a937-20.rule" in labels_pr20
-        assert (
-            "traefik.http.services.preview-owner-repo-b0a937-20.loadbalancer.server.port"
-            in labels_pr20
-        )
-        assert "traefik.http.routers.preview.rule" not in labels_pr10
-        assert "traefik.http.routers.preview.rule" not in labels_pr20
+        assert "traefik.http.routers.preview-owner-repo-b0a937-20.rule" in pr20
+        assert "preview-owner-repo-b0a937-10" not in pr20
 
     @pytest.mark.asyncio
     async def test_same_pr_number_across_repos_gets_unique_routers(
@@ -628,58 +603,23 @@ class TestPreviewLifecycleStubs:
         """PR numbers are per-repo: two repos' PR #7 must not share Traefik
         routers/Host rules (they would otherwise overwrite each other)."""
         service = GitHubService(settings)
+        mock_docker = MagicMock()
+        mock_docker._db = None
+        wire_pipeline(service, mock_docker, tmp_path)
+        seen = self._capture_overrides(mock_docker)
 
-        seen_labels: list[dict] = []
+        await service.create_preview(
+            "owner", "repo-a", 7, "main", "sha1", docker_service=mock_docker
+        )
+        await service.create_preview(
+            "owner", "repo-b", 7, "main", "sha2", docker_service=mock_docker
+        )
 
-        async def fake_start(image, name, labels, pr_number=0):
-            seen_labels.append(labels)
-            return f"container-{len(seen_labels)}"
-
-        def make_mock():
-            mock_docker = MagicMock()
-            mock_docker._db = None
-            mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-            mock_docker.has_compose = MagicMock(return_value=False)
-            mock_docker.get_compose_file = MagicMock(return_value=None)
-            mock_docker.get_compose_file.__name__ = "get_compose_file"
-            mock_docker.build_image = AsyncMock(
-                return_value="ephemeral-preview:abc123"
-            )
-            mock_docker._ensure_network = AsyncMock()
-            mock_docker.start_container = AsyncMock(side_effect=fake_start)
-            return mock_docker
-
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            await service.create_preview(
-                "owner", "repo-a", 7, "main", "sha1",
-                docker_service=make_mock(),
-            )
-            await service.create_preview(
-                "owner", "repo-b", 7, "main", "sha2",
-                docker_service=make_mock(),
-            )
-
-        rules = {
-            key.removeprefix("traefik.http.routers.").removesuffix(".rule")
-            for labels in seen_labels
-            for key in labels
-            if key.endswith(".rule")
-        }
-        hosts = {
-            value
-            for labels in seen_labels
-            for key, value in labels.items()
-            if key.endswith(".rule")
-        }
-
-        assert rules == {"preview-owner-repo-a-412897-7", "preview-owner-repo-b-eb530a-7"}
-        assert hosts == {
-            "Host(`pr-7-owner-repo-a-412897.ephemeral.local`)",
-            "Host(`pr-7-owner-repo-b-eb530a.ephemeral.local`)",
-        }
+        a, b = seen
+        assert '"traefik.http.routers.preview-owner-repo-a-412897-7.rule": ' in a
+        assert "Host(`pr-7-owner-repo-a-412897.ephemeral.local`)" in a
+        assert '"traefik.http.routers.preview-owner-repo-b-eb530a-7.rule": ' in b
+        assert "Host(`pr-7-owner-repo-b-eb530a.ephemeral.local`)" in b
 
 
 class TestConcurrencyGuard:
@@ -689,75 +629,53 @@ class TestConcurrencyGuard:
     async def test_concurrent_create_preview_serialized(
         self, settings: Settings, tmp_path: MagicMock
     ) -> None:
-        """Two concurrent create_preview calls for the same PR with a DB should
-        produce exactly one container and one DB record."""
+        """Two concurrent create_preview calls for the same PR head with a DB
+        produce exactly one build and one DB record."""
         import asyncio
+        from types import SimpleNamespace
 
         service = GitHubService(settings)
+        state: dict = {"record": None, "creates": 0}
 
-        state = {"record_exists": False}
-
-        # Every mocked I/O boundary yields to the event loop (simulating real
-        # DB/Docker round-trips) so the second coroutine actually runs its
-        # pre-check while the first is mid-create. Without these yields, each
-        # coroutine runs start-to-finish before the other starts, and the test
-        # passes even when the per-PR lock is broken.
+        # Every mocked I/O boundary yields to the event loop so the second
+        # coroutine runs its pre-check while the first is mid-create;
+        # without the lock both would see "no row" and both would build.
         async def fake_get_preview_by_pr(pr_number, repo):
             await asyncio.sleep(0)
-            if state["record_exists"]:
-                mock = MagicMock()
-                mock.status = "running"
-                return mock
-            return None
+            return state["record"]
 
-        async def fake_upsert_preview_record(*args, **kwargs):
+        async def fake_create_preview_record(**kwargs):
             await asyncio.sleep(0)
-            if kwargs.get("status") == "running":
-                state["record_exists"] = True
+            state["creates"] += 1
+            state["record"] = SimpleNamespace(
+                id="row-1", served_sha=None, url=None, container_id=None,
+                stack=True, failure_reason=None, log_tail=None, image_tag=None,
+                **{k: kwargs[k] for k in ("status", "branch", "commit_sha")},
+            )
+            return state["record"]
 
-        async def fake_build_image(*args, **kwargs):
+        async def yield_once(*args, **kwargs):
             await asyncio.sleep(0)
-            return "ephemeral-preview:abc123"
-
-        async def fake_ensure_network():
-            await asyncio.sleep(0)
-
-        async def fake_start_container(*args, **kwargs):
-            await asyncio.sleep(0)
-            return "container-abc-123"
 
         mock_docker = MagicMock()
-        mock_docker._db = MagicMock()  # truthy — activates idempotency path
-        mock_docker._db.commit = AsyncMock()
-        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-        mock_docker.has_compose = MagicMock(return_value=False)
-        mock_docker.get_compose_file = MagicMock(return_value=None)
-        mock_docker.get_compose_file.__name__ = "get_compose_file"
+        mock_docker._db = MagicMock()
+        mock_docker._db.commit = AsyncMock(side_effect=yield_once)
+        wire_pipeline(service, mock_docker, tmp_path)
         mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
-        mock_docker.upsert_preview_record = AsyncMock(side_effect=fake_upsert_preview_record)
-        mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
-        mock_docker._ensure_network = AsyncMock(side_effect=fake_ensure_network)
-        mock_docker.start_container = AsyncMock(side_effect=fake_start_container)
-
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            await asyncio.gather(
-                service.create_preview("owner", "repo", 42, "main", "sha1", docker_service=mock_docker),
-                service.create_preview("owner", "repo", 42, "main", "sha2", docker_service=mock_docker),
-            )
-
-        assert mock_docker.start_container.call_count == 1, (
-            f"Expected 1 container start, got {mock_docker.start_container.call_count}"
+        mock_docker.create_preview_record = AsyncMock(
+            side_effect=fake_create_preview_record
         )
-        running_writes = [
-            c for c in mock_docker.upsert_preview_record.call_args_list
-            if c.kwargs.get("status") == "running"
-        ]
-        assert len(running_writes) == 1, (
-            f"Expected 1 running DB record, got {len(running_writes)}"
+        mock_docker.compose_build = AsyncMock(side_effect=yield_once)
+
+        results = await asyncio.gather(
+            service.create_preview("owner", "repo", 42, "main", "sha1", docker_service=mock_docker),
+            service.create_preview("owner", "repo", 42, "main", "sha1", docker_service=mock_docker),
         )
+
+        assert mock_docker.compose_build.call_count == 1
+        assert state["creates"] == 1
+        assert state["record"].status == "running"
+        assert [r["status"] for r in results] == ["created", "created"]
 
     @pytest.mark.asyncio
     async def test_different_prs_get_different_locks(
@@ -767,39 +685,28 @@ class TestConcurrencyGuard:
         import asyncio
 
         service = GitHubService(settings)
-
         call_order: list[str] = []
 
         async def fake_build(*args, **kwargs):
             await asyncio.sleep(0)
             call_order.append("build")
-            return "ephemeral-preview:abc123"
 
-        async def fake_start(*args, **kwargs):
+        async def fake_up(*args, **kwargs):
             await asyncio.sleep(0)
-            call_order.append("start")
-            return "container-abc-123"
+            call_order.append("up")
 
         mock_docker = MagicMock()
         mock_docker._db = None
-        mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
-        mock_docker.has_compose = MagicMock(return_value=False)
-        mock_docker.get_compose_file = MagicMock(return_value=None)
-        mock_docker.get_compose_file.__name__ = "get_compose_file"
-        mock_docker.build_image = AsyncMock(side_effect=fake_build)
-        mock_docker._ensure_network = AsyncMock()
-        mock_docker.start_container = AsyncMock(side_effect=fake_start)
+        wire_pipeline(service, mock_docker, tmp_path)
+        mock_docker.compose_build = AsyncMock(side_effect=fake_build)
+        mock_docker.compose_up_wait = AsyncMock(side_effect=fake_up)
 
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            await asyncio.gather(
-                service.create_preview("owner", "repo", 10, "main", "sha1", docker_service=mock_docker),
-                service.create_preview("owner", "repo", 20, "main", "sha2", docker_service=mock_docker),
-            )
+        await asyncio.gather(
+            service.create_preview("owner", "repo", 10, "main", "sha1", docker_service=mock_docker),
+            service.create_preview("owner", "repo", 20, "main", "sha2", docker_service=mock_docker),
+        )
 
-        assert len(call_order) == 4
+        assert sorted(call_order) == ["build", "build", "up", "up"]
 
     @pytest.mark.asyncio
     async def test_teardown_acquires_per_pr_lock(self, settings: Settings) -> None:

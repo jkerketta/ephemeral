@@ -1,20 +1,24 @@
-"""Docker container management service.
+"""Docker / Compose preview pipeline.
 
-Handles building preview images from PR branches,
-starting/stopping preview containers, managing Traefik labels
-for dynamic routing, and cleanup of expired environments.
+Every preview is a Compose project: the PR head is fetched from the base
+repo (``refs/pull/<n>/head``), the compose file (or one synthesized for a
+bare Dockerfile) is policed twice (raw YAML, then the normalized model),
+a generated override file adds ownership labels, limits, hardening and
+Traefik routing, then ``build`` → ``up --wait`` → HTTP readiness probe.
+Also: teardown helpers, label sweeps and the stale-image sweep.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import posixpath
 import re
 import subprocess
-import tempfile
 import time
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import docker
+import httpx
 import yaml
 from docker.errors import DockerException, NotFound
 from sqlalchemy import select
@@ -40,8 +45,8 @@ logger = logging.getLogger(__name__)
 # prefixed network Traefik has no interface on.
 NETWORK_NAME = "ephemeral-proxy"
 # Control-plane network: the backend container and Postgres only.
-# Preview containers are never attached to it (attach_traefik strips it),
-# so PR workloads cannot reach the state DB or the orchestrator.
+# Preview containers are never attached to it: the override only adds
+# the proxy network and the policy rejects non-project-local networks.
 CONTROL_NETWORK_NAME = "ephemeral-control"
 # Image repo-name prefixes owned by this service: per-SHA single-image
 # builds (ephemeral-preview:<sha>) and compose-built stack images
@@ -81,6 +86,13 @@ COMPOSE_FILES: tuple[str, ...] = (
     "docker-compose.yml",
 )
 COMPOSE_TIMEOUT = 600
+COMPOSE_CONFIG_TIMEOUT = 60
+COMPOSE_BUILD_TIMEOUT = 900
+# `up --wait` is bounded by --wait-timeout; the margin covers image pulls
+# and container (re)creation before waiting starts.
+COMPOSE_UP_MARGIN = 300
+READY_POLL_INTERVAL = 2.0
+_TRAEFIK_NOT_FOUND = "404 page not found"
 WEB_LABEL_KEY = "ephemeral.web"
 WEB_LABEL_VALUE = "true"
 HARDEN_LABEL_KEY = "ephemeral.harden"
@@ -116,45 +128,6 @@ def preview_hostname(pr_number: int, domain: str, scope: str | None = None) -> s
     return f"{preview_host_label(pr_number, scope)}.{domain}"
 
 
-def traefik_labels(
-    pr_number: int,
-    domain: str,
-    port: int,
-    scope: str | None = None,
-    repo_full_name: str | None = None,
-) -> dict[str, str]:
-    """Build the per-preview label set (Traefik routing + ownership).
-
-    Router/service names and Host rules are namespaced with ``scope`` so
-    concurrent previews of different repos can never collide in Traefik.
-    ``ephemeral.managed``/``ephemeral.repo``/``ephemeral.pr`` are the
-    ownership labels teardown uses to find previews without a DB row.
-    """
-    router = (
-        f"preview-{scope}-{pr_number}".lower()
-        if scope
-        else f"preview-{pr_number}"
-    )
-    labels = {
-        "ephemeral.managed": "true",
-        "ephemeral.preview": "true",
-        "ephemeral.pr": str(pr_number),
-    }
-    if repo_full_name:
-        labels["ephemeral.repo"] = repo_full_name.strip().lower()
-    return {
-        **labels,
-        "traefik.enable": "true",
-        f"traefik.http.routers.{router}.rule": (
-            f"Host(`{preview_hostname(pr_number, domain, scope)}`)"
-        ),
-        f"traefik.http.routers.{router}.entrypoints": "web",
-        f"traefik.http.services.{router}.loadbalancer.server.port": (
-            str(port)
-        ),
-    }
-
-
 def find_compose_file(repo_path: Path) -> Path | None:
     """Return the first canonical compose file under repo_path.
 
@@ -165,42 +138,6 @@ def find_compose_file(repo_path: Path) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
-
-
-def _volumes_from_mounts(mounts: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Convert container ``Mounts`` into ``containers.run`` volumes kwargs.
-
-    Bind mounts are dropped unconditionally: PR-supplied binds can point
-    anywhere on the host (including ``/`` and the docker socket), so only
-    named volumes survive the recreate. Compose project internals stay
-    intact on the stack's own network.
-    """
-    volumes: dict[str, Any] = {}
-    for mount in mounts or []:
-        mount_type = mount.get("Type")
-        destination = mount.get("Destination")
-        if mount_type == "volume":
-            source = mount.get("Name")
-        elif mount_type == "bind":
-            continue  # never re-bind host paths into preview containers
-        else:
-            continue
-        if not source or not destination:
-            continue
-        mode = mount.get("Mode") or ("rw" if mount.get("RW", True) else "ro")
-        volumes[source] = {"bind": destination, "mode": mode}
-    return volumes
-
-
-def _web_port_from_config(config: dict[str, Any]) -> int | None:
-    """Extract the lowest exposed TCP port from container Config."""
-    exposed = config.get("ExposedPorts") or {}
-    ports = [
-        int(match.group(1))
-        for key in exposed
-        if (match := re.fullmatch(r"(\d+)/tcp", str(key)))
-    ]
-    return min(ports) if ports else None
 
 
 def _sanitize_process_output(
@@ -281,7 +218,6 @@ SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "GIT_TERMINAL_PROMPT",
     }
 )
-GIT_TIMEOUT = 300
 _URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
 
 
@@ -333,13 +269,23 @@ def _redact_url_credentials(text: str) -> str:
 
 
 class DockerServiceError(Exception):
-    """Base exception for Docker service errors."""
+    """Base exception for Docker service errors.
+
+    ``output`` optionally carries the raw process output behind the
+    failure (for the sanitized PR log tail); the message stays short.
+    """
+
+    def __init__(self, message: str = "", *, output: bytes | str | None = None) -> None:
+        super().__init__(message)
+        self.output = output
 
 
 # --- Compose privilege filter (CRITICAL-2, S2, S3) --------------------------
 #
-# Interim denylist over the raw YAML (the normalized-model allowlist is
-# Phase B). Every check fails closed: anything the filter cannot reason
+# First policy pass: a denylist over the raw YAML, run BEFORE Compose
+# resolves anything (include / extends.file / interpolation). The
+# normalized-model allowlist below is the second pass. Every check fails
+# closed: anything the filter cannot reason
 # about (other files, interpolated values, paths outside the checkout)
 # is rejected rather than assumed safe.
 
@@ -506,8 +452,7 @@ def _volume_violation(where: str, entry: Any) -> str | None:
     if norm_source == _HOST_ROOT or norm_source.startswith("/.."):
         return f"{where}: bind-mounts the host root ({entry})"
     if norm_source.startswith("/"):
-        # Only the web container gets its mounts stripped on recreate,
-        # so a sidecar would keep e.g. /etc/shadow for the stack's life.
+        # Binds are host paths for every service, sidecars included.
         return (
             f"{where}: bind-mounts a host path ({entry}); "
             "host-path binds are not allowed"
@@ -695,8 +640,7 @@ def compose_privilege_violations(
 ) -> list[str]:
     """Return human-readable violations of the preview privilege policy.
 
-    Applies to every service (web and sidecar alike: hardening on
-    recreate touches only the web container). Rejected: docker.sock and
+    Applies to every service, web and sidecar alike. Rejected: docker.sock and
     all bind mounts (absolute or relative), privileged mode, non-private
     pid/ipc/cgroup, any uts/userns_mode, network_mode other than ``none``
     or ``service:<local service>``, devices/cap_add/sysctls/gpus and
@@ -836,6 +780,642 @@ def compose_privilege_violations(
     return violations
 
 
+# --- Normalized-model allowlist (plan §1.7, fixes S2/S3) --------------------
+#
+# Second policy pass, run on ``docker compose config --format json`` output:
+# includes/extends are resolved, ``${VAR}`` interpolated, paths absolute.
+# Anything not explicitly allowed is a violation.
+
+_ALLOWED_TOP_LEVEL_KEYS = frozenset({"name", "services", "volumes", "networks"})
+_ALLOWED_SERVICE_KEYS = frozenset(
+    {
+        # image / build
+        "image", "build", "pull_policy",
+        # process
+        "command", "entrypoint", "working_dir", "user", "environment",
+        "env_file", "labels", "healthcheck", "depends_on", "restart",
+        "stop_signal", "stop_grace_period", "init", "tmpfs", "shm_size",
+        "tty", "stdin_open", "profiles", "oom_score_adj",
+        # networking
+        "expose", "hostname", "networks", "extra_hosts", "network_mode",
+        # storage
+        "volumes",
+        # hardening (forced again by the override)
+        "read_only", "cap_drop", "security_opt",
+        # resources (capped by the server maximums)
+        "deploy",
+    }
+)
+_ALLOWED_BUILD_KEYS = frozenset(
+    {"context", "dockerfile", "args", "target", "labels", "cache_from"}
+)
+_ALLOWED_NETWORK_KEYS = frozenset(
+    {"name", "driver", "ipam", "external", "internal", "labels", "attachable"}
+)
+_ALLOWED_VOLUME_KEYS = frozenset({"name", "driver", "external", "labels"})
+# Labels a PR may set itself; every other ``ephemeral.*`` label is
+# server-owned (ownership/teardown) and ``traefik.*`` would let a PR route
+# another tenant's hostname to its own container.
+_USER_EPHEMERAL_LABELS = frozenset({WEB_LABEL_KEY, HARDEN_LABEL_KEY, "ephemeral.port"})
+_MAX_SHM_BYTES = 256 * 1024 * 1024
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*$", re.IGNORECASE)
+_SIZE_UNITS = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+
+
+def parse_size(value: Any) -> int | None:
+    """Bytes for a compose size (``512m``, ``"268435456"``, 1024)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    match = _SIZE_RE.match(str(value))
+    if not match:
+        return None
+    return int(float(match.group(1)) * _SIZE_UNITS[match.group(2).lower()])
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _inside(checkout: Path, path: str | Path) -> bool:
+    """True when ``path`` (absolute, or relative to the checkout) resolves
+    inside the checkout, symlinks included."""
+    root = Path(checkout).resolve()
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        candidate.resolve().relative_to(root)
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+def _top_level_normalized_violations(model: dict[str, Any]) -> list[str]:
+    violations: list[str] = []
+    project = str(model.get("name") or "")
+    for key in model:
+        if key not in _ALLOWED_TOP_LEVEL_KEYS and not str(key).startswith("x-"):
+            violations.append(f"top-level {key} is not allowed")
+
+    for kind, allowed_keys, default_driver in (
+        ("networks", _ALLOWED_NETWORK_KEYS, "bridge"),
+        ("volumes", _ALLOWED_VOLUME_KEYS, "local"),
+    ):
+        section = model.get(kind)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            violations.append(f"top-level {kind} is not a mapping")
+            continue
+        for name, config in section.items():
+            label = f"{kind[:-1]} '{name}'"
+            config = config or {}
+            if not isinstance(config, dict):
+                violations.append(f"{label} is not a mapping")
+                continue
+            for key in config:
+                if key not in allowed_keys:
+                    violations.append(f"{label}: {key} is not allowed")
+            external = config.get("external")
+            if isinstance(external, dict) or (
+                external is not None and _truthy(external)
+            ):
+                violations.append(f"{label}: external {kind} are not allowed")
+            explicit = config.get("name")
+            if explicit is not None and str(explicit) != f"{project}_{name}":
+                violations.append(
+                    f"{label}: name {explicit!r} escapes project scoping"
+                )
+            driver = config.get("driver")
+            if driver is not None and str(driver).strip().lower() != default_driver:
+                violations.append(
+                    f"{label}: driver {driver!r} (only '{default_driver}')"
+                )
+            ipam = config.get("ipam")
+            if isinstance(ipam, dict) and (
+                _present(ipam.get("config")) or _present(ipam.get("driver"))
+                or _present(ipam.get("options"))
+            ):
+                violations.append(f"{label}: custom ipam is not allowed")
+    return violations
+
+
+def _build_normalized_violations(
+    where: str, build: Any, checkout: Path
+) -> list[str]:
+    if not isinstance(build, dict):
+        return [f"{where}: build {build!r} is not a valid build definition"]
+    violations = [
+        f"{where}: build.{key} is not allowed"
+        for key in build
+        if key not in _ALLOWED_BUILD_KEYS
+    ]
+    context = str(build.get("context") or "")
+    if not context or _URL_CONTEXT_RE.match(context) or not _inside(checkout, context):
+        violations.append(f"{where}: build context {context!r} is outside the checkout")
+        return violations
+    dockerfile = build.get("dockerfile")
+    if dockerfile is not None:
+        target = Path(str(dockerfile))
+        if not target.is_absolute():
+            target = Path(context) / target
+        if not _inside(checkout, target):
+            violations.append(
+                f"{where}: build dockerfile {dockerfile!r} is outside the checkout"
+            )
+    for ref in build.get("cache_from") or []:
+        text = str(ref).strip().lower()
+        if text.startswith("type=") and not text.startswith("type=registry"):
+            violations.append(f"{where}: build.cache_from {ref!r} (registry refs only)")
+    return violations
+
+
+def _deploy_violations(
+    where: str, deploy: Any, settings: Settings | None
+) -> list[str]:
+    if not isinstance(deploy, dict):
+        return [f"{where}: deploy {deploy!r} is not a mapping"]
+    violations: list[str] = []
+    for key, value in deploy.items():
+        if key == "resources":
+            continue
+        if key == "placement" and not _present(value):
+            continue  # compose emits an empty placement in normalized output
+        violations.append(f"{where}: deploy.{key} is not allowed")
+    resources = deploy.get("resources") or {}
+    if not isinstance(resources, dict):
+        return [*violations, f"{where}: deploy.resources is not a mapping"]
+    for key in resources:
+        if key != "limits":
+            violations.append(f"{where}: deploy.resources.{key} is not allowed")
+    limits = resources.get("limits") or {}
+    if not isinstance(limits, dict):
+        return [*violations, f"{where}: deploy.resources.limits is not a mapping"]
+    settings = settings or get_settings()
+    caps: dict[str, tuple[Any, Any]] = {
+        "memory": (parse_size(limits.get("memory")), parse_size(settings.preview_memory)),
+        "cpus": (_as_float(limits.get("cpus")), _as_float(settings.preview_cpus)),
+        "pids": (_as_int(limits.get("pids")), settings.preview_pids),
+    }
+    for key in limits:
+        if key not in caps:
+            violations.append(f"{where}: deploy.resources.limits.{key} is not allowed")
+    for key, (requested, cap) in caps.items():
+        if key not in limits:
+            continue
+        if requested is None:
+            violations.append(f"{where}: deploy.resources.limits.{key} is invalid")
+        elif cap is not None and (requested <= 0 or requested > cap):
+            violations.append(
+                f"{where}: deploy.resources.limits.{key} {limits[key]} exceeds "
+                f"the server maximum"
+            )
+    return violations
+
+
+def _service_normalized_violations(
+    name: str,
+    service: dict[str, Any],
+    model: dict[str, Any],
+    checkout: Path,
+    settings: Settings | None,
+) -> list[str]:
+    where = f"service '{name}'"
+    violations: list[str] = []
+    for key in service:
+        if key not in _ALLOWED_SERVICE_KEYS and not str(key).startswith("x-"):
+            violations.append(f"{where}: {key} is not allowed")
+
+    if "build" in service and service["build"] is not None:
+        violations.extend(
+            _build_normalized_violations(where, service["build"], checkout)
+        )
+
+    env_files = service.get("env_file")
+    for path in _env_file_paths(env_files) if env_files is not None else []:
+        if not _inside(checkout, path):
+            violations.append(f"{where}: env_file {path!r} is outside the checkout")
+
+    for key in _service_labels(service):
+        lowered = str(key).strip().lower()
+        if lowered.startswith("traefik.") or (
+            lowered.startswith("ephemeral.") and lowered not in _USER_EPHEMERAL_LABELS
+        ) or lowered.startswith("com.docker.compose."):
+            violations.append(f"{where}: label {key!r} is reserved")
+
+    shm = service.get("shm_size")
+    if shm is not None:
+        size = parse_size(shm)
+        if size is None or size > _MAX_SHM_BYTES:
+            violations.append(f"{where}: shm_size {shm} exceeds 256m")
+
+    oom = service.get("oom_score_adj")
+    if oom is not None and (_as_int(oom) is None or _as_int(oom) < 0):
+        violations.append(f"{where}: oom_score_adj {oom} (must be >= 0)")
+
+    extra_hosts = service.get("extra_hosts")
+    if extra_hosts and "host-gateway" in str(extra_hosts):
+        violations.append(f"{where}: extra_hosts host-gateway is not allowed")
+
+    network_mode = service.get("network_mode")
+    if network_mode is not None:
+        value = str(network_mode)
+        target = value.split(":", 1)[1] if value.startswith("service:") else None
+        if value != "none" and target not in (model.get("services") or {}):
+            violations.append(
+                f"{where}: network_mode {value!r} (only 'none' or "
+                "'service:<service in this project>')"
+            )
+
+    declared = model.get("networks")
+    declared = declared if isinstance(declared, dict) else {}
+    service_networks = service.get("networks") or {}
+    if isinstance(service_networks, list):
+        service_networks = {str(n): None for n in service_networks}
+    if not isinstance(service_networks, dict):
+        violations.append(f"{where}: networks is not a mapping")
+        service_networks = {}
+    for net, config in service_networks.items():
+        if net not in declared:
+            violations.append(f"{where}: network '{net}' is not project-local")
+        for key in (config or {}):
+            if key != "aliases":
+                violations.append(f"{where}: networks.{net}.{key} is not allowed")
+
+    declared_volumes = model.get("volumes")
+    declared_volumes = declared_volumes if isinstance(declared_volumes, dict) else {}
+    for entry in service.get("volumes") or []:
+        if not isinstance(entry, dict):
+            violations.append(f"{where}: volume {entry!r} is not normalized")
+            continue
+        mount_type = str(entry.get("type") or "").lower()
+        source = entry.get("source")
+        if mount_type == "tmpfs":
+            continue
+        if mount_type == "volume":
+            if source and str(source) not in declared_volumes:
+                violations.append(
+                    f"{where}: volume source {source!r} is not project-local"
+                )
+            continue
+        violations.append(
+            f"{where}: {mount_type or 'unknown'} mount {source!r} -> "
+            f"{entry.get('target')!r} (only named volumes and tmpfs are allowed)"
+        )
+
+    security_opt = service.get("security_opt") or []
+    for opt in security_opt if isinstance(security_opt, list) else [security_opt]:
+        if str(opt).strip().lower() not in _ALLOWED_SECURITY_OPTS:
+            violations.append(f"{where}: security_opt {opt!r} (only no-new-privileges)")
+
+    if "deploy" in service and service["deploy"] is not None:
+        violations.extend(_deploy_violations(where, service["deploy"], settings))
+    return violations
+
+
+def normalized_policy_violations(
+    model: dict[str, Any],
+    checkout: Path,
+    settings: Settings | None = None,
+) -> list[str]:
+    """Allowlist validator over ``docker compose config --format json``.
+
+    ``model`` is the normalized project (absolute paths, interpolated
+    values, includes resolved); ``checkout`` is the PR checkout every
+    build context, dockerfile and env_file must resolve inside. Returns
+    human-readable violations (empty = allowed).
+    """
+    if not isinstance(model, dict):
+        return ["compose model is not a mapping"]
+    violations = _top_level_normalized_violations(model)
+    services = model.get("services") or {}
+    if not isinstance(services, dict) or not services:
+        return [*violations, "compose project defines no services"]
+    for name in sorted(services, key=str):
+        service = services[name]
+        if not isinstance(service, dict):
+            violations.append(f"service '{name}' is not a mapping")
+            continue
+        violations.extend(
+            _service_normalized_violations(str(name), service, model, checkout, settings)
+        )
+    return violations
+
+
+def _service_labels(service: dict[str, Any]) -> dict[str, str]:
+    labels = service.get("labels") or {}
+    if isinstance(labels, list):
+        pairs = (str(item).split("=", 1) for item in labels)
+        return {p[0]: (p[1] if len(p) > 1 else "") for p in pairs}
+    return {str(k): str(v) for k, v in labels.items()} if isinstance(labels, dict) else {}
+
+
+def web_service_name(model: dict[str, Any]) -> str:
+    """The single service labeled ``ephemeral.web=true``."""
+    services = model.get("services") or {}
+    matches = sorted(
+        str(name)
+        for name, service in services.items()
+        if isinstance(service, dict)
+        and _service_labels(service).get(WEB_LABEL_KEY, "").strip().lower()
+        == WEB_LABEL_VALUE
+    )
+    if len(matches) != 1:
+        raise DockerServiceError(
+            f"exactly one service must carry the label "
+            f"'{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' (found {len(matches)}"
+            + (f": {', '.join(matches)}" if matches else "")
+            + ")"
+        )
+    return matches[0]
+
+
+def resolve_web_port(service: dict[str, Any], default_port: int) -> int:
+    """``ephemeral.port`` label → lowest ``expose`` → ``default_port``."""
+    raw = _service_labels(service).get("ephemeral.port", "").strip()
+    if raw:
+        port = _as_int(raw)
+        if port is None or not 0 < port < 65536:
+            raise DockerServiceError(f"invalid ephemeral.port label {raw!r}")
+        return port
+    exposed = [
+        int(match.group(1))
+        for item in service.get("expose") or []
+        if (match := re.match(r"^\s*(\d+)", str(item)))
+    ]
+    return min(exposed) if exposed else default_port
+
+
+def _yaml_str(value: Any) -> str:
+    """A YAML double-quoted scalar (JSON strings are valid YAML)."""
+    return json.dumps(str(value))
+
+
+def _compose_literal(value: Any) -> str:
+    """Escape ``$`` so Compose interpolation leaves the value intact."""
+    return str(value).replace("$", "$$")
+
+
+def _limit_values(service: dict[str, Any], settings: Settings) -> dict[str, str]:
+    """Per-service ``deploy.resources.limits``: the server maximum, or the
+    service's own lower value. Emitted as deploy limits (not mem_limit/
+    cpus/pids_limit) because Compose rejects distinct values on both."""
+    limits = (
+        ((service.get("deploy") or {}).get("resources") or {}).get("limits") or {}
+        if isinstance(service.get("deploy"), dict)
+        else {}
+    )
+    memory = _yaml_str(_compose_literal(settings.preview_memory))
+    user_mem, cap_mem = parse_size(limits.get("memory")), parse_size(settings.preview_memory)
+    if user_mem and cap_mem and 0 < user_mem < cap_mem:
+        memory = _yaml_str(str(user_mem))
+    cpus = _yaml_str(_compose_literal(settings.preview_cpus))
+    user_cpus, cap_cpus = _as_float(limits.get("cpus")), _as_float(settings.preview_cpus)
+    if user_cpus and cap_cpus and 0 < user_cpus < cap_cpus:
+        cpus = _yaml_str(str(user_cpus))
+    pids = settings.preview_pids
+    user_pids = _as_int(limits.get("pids"))
+    if user_pids and 0 < user_pids < pids:
+        pids = user_pids
+    return {"memory": memory, "cpus": cpus, "pids": str(int(pids))}
+
+
+def render_override(
+    model: dict[str, Any],
+    *,
+    settings: Settings,
+    repo_full_name: str,
+    pr_number: int,
+    sha: str,
+    preview_id: str,
+    router: str,
+    hostname: str,
+) -> str:
+    """Render the generated override file (plan §1.8) as YAML text.
+
+    Written by hand so the Compose ``!reset`` tag is emitted for
+    ``ports`` (Compose ≥ 2.24). Every service gets ownership labels,
+    resource limits, ``cap_drop: [ALL]``, ``no-new-privileges``, no host
+    ports and a restart policy; the web service additionally gets the
+    Traefik router labels, the proxy network and (unless the repo is on
+    the harden opt-out allowlist AND sets ``ephemeral.harden=false``)
+    ``read_only`` + a ``/tmp`` tmpfs.
+    """
+    from app.services.ingress import router_labels
+
+    services = model.get("services") or {}
+    web = web_service_name(model)
+    web_service = services[web]
+    if web_service.get("network_mode") is not None:
+        raise DockerServiceError(
+            f"web service '{web}' cannot use network_mode: it must join the "
+            "proxy network"
+        )
+    repo = repo_full_name.strip().lower()
+    ownership = {
+        "ephemeral.managed": "true",
+        "ephemeral.repo": repo,
+        "ephemeral.pr": str(pr_number),
+        "ephemeral.sha": sha,
+        "ephemeral.preview_id": preview_id or "",
+    }
+    harden = True
+    if _service_labels(web_service).get(HARDEN_LABEL_KEY, "").strip().lower() == "false":
+        if repo in settings.harden_optout_repos_set:
+            logger.info(
+                "Hardening relaxed for %s pr=%d (harden opt-out allowlist)",
+                repo, pr_number,
+            )
+            harden = False
+        else:
+            logger.warning(
+                "Ignoring ephemeral.harden=false for %s pr=%d: repo is not on "
+                "EPHEMERAL_HARDEN_OPTOUT_REPOS",
+                repo, pr_number,
+            )
+
+    lines = ["# generated by ephemeral: never edit; one per (repo, pr)", "services:"]
+    uses_default = False
+    for name in sorted(services, key=str):
+        service = services[name] if isinstance(services[name], dict) else {}
+        labels = {k: _compose_literal(v) for k, v in ownership.items()}
+        is_web = str(name) == web
+        if is_web:
+            port = resolve_web_port(service, settings.default_port)
+            labels.update(
+                {
+                    "ephemeral.preview": "true",
+                    WEB_LABEL_KEY: WEB_LABEL_VALUE,
+                    # router_labels already escapes "$" where needed.
+                    **router_labels(router, hostname, port, settings),
+                }
+            )
+        limits = _limit_values(service, settings)
+        lines.append(f"  {_yaml_str(name)}:")
+        lines.append("    labels:")
+        lines.extend(f"      {_yaml_str(k)}: {_yaml_str(v)}" for k, v in labels.items())
+        lines += [
+            "    deploy:",
+            "      resources:",
+            "        limits:",
+            f"          memory: {limits['memory']}",
+            f"          cpus: {limits['cpus']}",
+            f"          pids: {limits['pids']}",
+            '    cap_drop: ["ALL"]',
+            '    security_opt: ["no-new-privileges:true"]',
+            "    ports: !reset []",
+            '    restart: "unless-stopped"',
+        ]
+        if is_web:
+            declared = service.get("networks")
+            if isinstance(declared, dict) and declared:
+                nets = [str(n) for n in declared]
+            elif isinstance(declared, list) and declared:
+                nets = [str(n) for n in declared]
+            else:
+                nets = ["default"]
+            if NETWORK_NAME not in nets:
+                nets.append(NETWORK_NAME)
+            uses_default = "default" in nets
+            lines.append(f"    networks: [{', '.join(_yaml_str(n) for n in nets)}]")
+            if harden:
+                lines.append("    read_only: true")
+                lines.append('    tmpfs: ["/tmp:size=64m"]')
+    lines += [
+        "networks:",
+        f"  {_yaml_str(NETWORK_NAME)}:",
+        "    external: true",
+        f"    name: {_yaml_str(NETWORK_NAME)}",
+    ]
+    if uses_default:
+        lines.append('  "default": {}')
+    return "\n".join(lines) + "\n"
+
+
+SYNTH_COMPOSE_NAME = ".ephemeral-compose.yml"
+
+
+def resolve_compose_file(checkout: Path, default_port: int) -> Path:
+    """The repo's compose file, or a synthesized one for a bare Dockerfile.
+
+    Fails with "no compose file or Dockerfile in repository root" when
+    neither exists. A compose file or Dockerfile that is a symlink out
+    of the checkout is rejected (it would read backend files).
+    """
+    checkout = Path(checkout)
+    found = find_compose_file(checkout)
+    if found is not None:
+        if not _inside(checkout, found):
+            raise DockerServiceError(
+                f"{found.name} resolves outside the checkout (symlink)"
+            )
+        return found
+    dockerfile = checkout / "Dockerfile"
+    if dockerfile.is_file():
+        if not _inside(checkout, dockerfile):
+            raise DockerServiceError("Dockerfile resolves outside the checkout (symlink)")
+        target = checkout / SYNTH_COMPOSE_NAME
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        content = (
+            "services:\n"
+            "  web:\n"
+            "    build: .\n"
+            f'    labels: {{"{WEB_LABEL_KEY}": "{WEB_LABEL_VALUE}"}}\n'
+            f'    environment: {{PORT: "{int(default_port)}"}}\n'
+        )
+        fd = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644
+        )
+        with os.fdopen(fd, "w") as handle:
+            handle.write(content)
+        return target
+    raise DockerServiceError("no compose file or Dockerfile in repository root")
+
+
+# --- PR fetch (B1: R2 private repos, R3 forks, R4 superseded SHA) -----------
+
+FETCH_TIMEOUT = 120
+GIT_STEP_TIMEOUT = 60
+PR_REF = "refs/ephemeral/pr"
+_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
+
+
+class SupersededError(Exception):
+    """The PR head moved past the event SHA: skip this job silently.
+
+    Deliberately NOT a DockerServiceError, so failure handling (state
+    ``failed`` + failure notification) never catches it.
+    """
+
+    def __init__(self, expected: str, actual: str) -> None:
+        super().__init__(
+            f"PR head is {actual[:12]}, event SHA {expected[:12]} was superseded"
+        )
+        self.expected = expected
+        self.actual = actual
+
+
+def _basic_auth_b64(token: str) -> str:
+    return base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+def git_auth_env(token: str) -> dict[str, str]:
+    """Env-only git auth: an ``http.extraHeader`` via GIT_CONFIG_*.
+
+    The token never reaches argv or ``.git/config``.
+    """
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {_basic_auth_b64(token)}",
+    }
+
+
+def scrub_secrets(text: str | None, *secrets: str | None) -> str:
+    """Replace each secret (raw and as its basic-auth b64) with ``***``."""
+    if not text:
+        return ""
+    for secret in secrets:
+        if not secret:
+            continue
+        for variant in (secret, _basic_auth_b64(secret)):
+            text = text.replace(variant, "***")
+    return _redact_url_credentials(text)
+
+
+LOG_TAIL_LINES = 50
+LOG_TAIL_BYTES = 8 * 1024
+
+
+def sanitize_log_tail(raw: bytes | str | None, *secrets: str | None) -> str:
+    """Sanitized, token-scrubbed last 50 lines (≤ 8 KB) of process output."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        raw = raw.encode()
+    text = scrub_secrets(_sanitize_process_output(raw, limit=LOG_TAIL_BYTES * 2), *secrets)
+    text = "\n".join(text.splitlines()[-LOG_TAIL_LINES:])
+    encoded = text.encode()
+    if len(encoded) > LOG_TAIL_BYTES:
+        text = "…" + encoded[-(LOG_TAIL_BYTES - 3):].decode(errors="ignore")
+    return text
+
+
+
+
 class DockerService:
     """Docker container operations for preview environments."""
 
@@ -871,11 +1451,16 @@ class DockerService:
         def _create() -> None:
             client = self._get_client()
             try:
-                client.networks.get(NETWORK_NAME)
-                logger.debug("Network '%s' already exists", NETWORK_NAME)
-            except NotFound:
-                client.networks.create(NETWORK_NAME, driver="bridge")
-                logger.info("Created network '%s'", NETWORK_NAME)
+                try:
+                    client.networks.get(NETWORK_NAME)
+                    logger.debug("Network '%s' already exists", NETWORK_NAME)
+                except NotFound:
+                    client.networks.create(NETWORK_NAME, driver="bridge")
+                    logger.info("Created network '%s'", NETWORK_NAME)
+            except DockerException as exc:
+                raise DockerServiceError(
+                    f"Cannot ensure network '{NETWORK_NAME}': {exc}"
+                ) from exc
 
         await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _create)
 
@@ -931,90 +1516,6 @@ class DockerService:
                 "or reserved networks and volumes."
             )
 
-    def has_compose(self, repo_path: Path) -> bool:
-        """Return True when the repo contains a canonical compose file."""
-        return find_compose_file(repo_path) is not None
-
-    def get_compose_file(self, repo_path: Path) -> Path | None:
-        """Return the canonical compose file to use for repo_path."""
-        return find_compose_file(repo_path)
-
-    def compose_up(
-        self,
-        project: str,
-        repo_path: Path,
-        compose_file: Path | None = None,
-        *,
-        repo_full_name: str | None = None,
-    ) -> list[str]:
-        """Bring up a Compose stack. Runs in thread pool.
-
-        Runs ``docker compose -p <project> [-f <file>] up -d --build``
-        inside ``repo_path``, then returns the stack's container IDs.
-
-        The compose file is parsed first and rejected unless every
-        service stays inside the preview privilege policy. Repos on the
-        server-side ``EPHEMERAL_COMPOSE_TRUSTED_REPOS`` allowlist skip
-        the filter; unknown repos are never trusted.
-        """
-        if compose_file is not None:
-            self._enforce_compose_privilege_policy(
-                compose_file, repo_full_name
-            )
-
-        env = _subprocess_env(self._settings)
-        cmd_base = ["docker", "compose", "-p", project]
-        if compose_file is not None:
-            cmd_base += ["-f", str(compose_file)]
-        up_cmd = [*cmd_base, "up", "-d", "--build"]
-        try:
-            subprocess.run(
-                up_cmd,
-                cwd=repo_path,
-                check=True,
-                capture_output=True,
-                timeout=COMPOSE_TIMEOUT,
-                env=env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise DockerServiceError(
-                f"docker compose up for project '{project}' timed out "
-                f"after {COMPOSE_TIMEOUT}s"
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            raise DockerServiceError(
-                f"compose up failed for project '{project}': "
-                f"{_sanitize_process_output(exc.stderr)}"
-            ) from exc
-
-        ps_cmd = [*cmd_base, "ps", "-q"]
-        try:
-            result = subprocess.run(
-                ps_cmd,
-                cwd=repo_path,
-                check=True,
-                capture_output=True,
-                timeout=60,
-                env=env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise DockerServiceError(
-                f"docker compose ps for project '{project}' timed out"
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            raise DockerServiceError(
-                f"compose ps failed for project '{project}': "
-                f"{_sanitize_process_output(exc.stderr)}"
-            ) from exc
-        container_ids = [
-            line.strip()
-            for line in result.stdout.decode().splitlines()
-            if line.strip()
-        ]
-        logger.info(
-            "Compose project '%s' up with %d containers", project, len(container_ids)
-        )
-        return container_ids
 
     def compose_down(
         self,
@@ -1057,385 +1558,331 @@ class DockerService:
                 f"{_sanitize_process_output(exc.stderr)}"
             ) from exc
 
-    def attach_traefik(
-        self,
-        container_ids: list[str],
-        pr_number: int,
-        repo_scope: str | None = None,
-        *,
-        repo_full_name: str | None = None,
-    ) -> str:
-        """Attach a Compose stack's web service to Traefik. Runs in thread pool.
 
-        Docker labels cannot be added after container creation, so the
-        web-labeled container is inspected, removed, and recreated with the
-        identical config plus the per-preview Traefik label set. The
-        recreated container is reconnected to every network the original
-        belonged to with its original aliases (compose service DNS like
-        ``db`` keeps resolving) and its Cmd/Entrypoint/volumes/WorkingDir/
-        User are preserved. Bind mounts are never preserved: a PR-declared
-        bind can point anywhere on the host filesystem.
+    # --- Unified compose pipeline (B2) ---------------------------------
 
-        Set label ``ephemeral.harden=false`` on the web service to opt out
-        of read_only/user/pids_limit/tmpfs hardening — honored only when
-        the owning repo is on the server-side
-        ``EPHEMERAL_HARDEN_OPTOUT_REPOS`` allowlist; for everyone else the
-        label is ignored (fail-closed) and full hardening applies.
-        ``cap_drop ALL`` + ``no-new-privileges`` always apply.
-
-        Returns the preview URL for the PR.
-        """
-        client = self._get_client()
-
-        web_container = None
-        stack_labels: dict[str, str] = {}
-        original_name: str | None = None
-        web_matches = 0
-        for cid in container_ids:
-            try:
-                container = client.containers.get(cid)
-            except NotFound:
-                logger.warning("Stack container %s not found, skipping", cid[:12])
-                continue
-            labels = dict(container.labels or {})
-            if labels.get(WEB_LABEL_KEY) == WEB_LABEL_VALUE:
-                web_matches += 1
-                web_container = container
-                stack_labels = labels
-                original_name = (container.attrs.get("Name") or "").lstrip("/")
-
-        if web_container is None:
-            raise DockerServiceError(
-                f"No container with label '{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' "
-                f"found in stack for pr={pr_number}"
-            )
-        if web_matches > 1:
-            raise DockerServiceError(
-                f"Multiple containers with label "
-                f"'{WEB_LABEL_KEY}={WEB_LABEL_VALUE}' found in stack for "
-                f"pr={pr_number}; exactly one web service is required"
-            )
-
-        attrs = web_container.attrs or {}
-        config = attrs.get("Config") or {}
-        image = (
-            web_container.image.tags[0]
-            if getattr(web_container.image, "tags", None)
-            else config.get("Image")
-        )
-        env = list(config.get("Env") or [])
-        command = list(config.get("Cmd") or []) or None
-        entrypoint = list(config.get("Entrypoint") or []) or None
-        working_dir = config.get("WorkingDir") or None
-        original_user = config.get("User") or None
-
-        # Capture BEFORE removing: the new container must rejoin every
-        # original network so compose service DNS (e.g. host "db") resolves,
-        # keeping each network's original aliases. NETWORK_NAME is skipped
-        # here; containers.run attaches it directly. CONTROL_NETWORK_NAME is
-        # dropped unconditionally: previews must never sit on the control
-        # plane, even if the PR's own compose file attached them there. The
-        # container-name alias is re-added because the recreated container
-        # reuses that name.
-        networks_attrs = (
-            (attrs.get("NetworkSettings") or {}).get("Networks") or {}
-        )
-        original_networks: dict[str, list[str]] = {}
-        for net_name, net_config in networks_attrs.items():
-            if net_name in (NETWORK_NAME, CONTROL_NETWORK_NAME):
-                continue
-            aliases = [
-                alias for alias in ((net_config or {}).get("Aliases") or []) if alias
-            ]
-            if original_name and original_name not in aliases:
-                aliases.append(original_name)
-            original_networks[net_name] = aliases
-
-        port = _web_port_from_config(config) or self._settings.default_port
-
-        run_kwargs: dict[str, Any] = {
-            "name": original_name,
-            "labels": {
-                **stack_labels,
-                **traefik_labels(
-                    pr_number,
-                    self._settings.traefik_domain,
-                    port,
-                    repo_scope,
-                    repo_full_name=repo_full_name,
-                ),
-            },
-            "detach": True,
-            "network": NETWORK_NAME,
-            "environment": env,
-            "cap_drop": ["ALL"],
-            "security_opt": ["no-new-privileges:true"],
-        }
-
-        harden_requested = (
-            stack_labels.get(HARDEN_LABEL_KEY, "true").strip().lower()
-            != "false"
-        )
-        repo_allowlisted = bool(
+    def _is_trusted(self, repo_full_name: str | None) -> bool:
+        return bool(
             repo_full_name
             and repo_full_name.strip().lower()
-            in self._settings.harden_optout_repos_set
+            in self._settings.compose_trusted_repos_set
         )
-        harden = True
-        if not harden_requested:
-            if repo_allowlisted:
-                logger.info(
-                    "Hardening relaxed for pr=%d (repo %s is on the "
-                    "harden opt-out allowlist)",
-                    pr_number,
-                    repo_full_name,
-                )
-                harden = False
-            else:
-                logger.warning(
-                    "Ignoring ephemeral.harden=false for pr=%d: repo %s "
-                    "is not on the server-side harden opt-out allowlist "
-                    "(EPHEMERAL_HARDEN_OPTOUT_REPOS)",
-                    pr_number,
-                    repo_full_name,
-                )
-        if harden:
-            run_kwargs.update(
-                read_only=True,
-                user=original_user or "1000:1000",
-                pids_limit=100,
-                tmpfs={"/tmp": "size=64m"},
-            )
-        elif original_user:
-            run_kwargs["user"] = original_user
 
-        if command is not None:
-            run_kwargs["command"] = command
-        if entrypoint is not None:
-            run_kwargs["entrypoint"] = entrypoint
-        if working_dir:
-            run_kwargs["working_dir"] = working_dir
+    @staticmethod
+    def _compose_cmd(
+        project: str, files: list[Path], env_file: Path | None
+    ) -> list[str]:
+        cmd = ["docker", "compose", "-p", project]
+        if env_file is not None:
+            # Explicit (backend-written) env file: the checkout's own .env
+            # never sets COMPOSE_*/DOCKER_* for the CLI (plan §1.7).
+            cmd += ["--env-file", str(env_file)]
+        for path in files:
+            cmd += ["-f", str(path)]
+        return cmd
 
-        volumes = _volumes_from_mounts(attrs.get("Mounts"))
-        if volumes:
-            run_kwargs["volumes"] = volumes
-
+    def _run_compose(
+        self, cmd: list[str], cwd: Path, timeout: int, what: str
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Run a compose subcommand with the minimal env; raise
+        DockerServiceError carrying the raw output for the log tail."""
         try:
-            web_container.stop(timeout=10)
-            web_container.remove(force=True)
-            new_container = client.containers.run(image, **run_kwargs)
-        except DockerException as exc:
-            raise DockerServiceError(
-                f"Failed to attach Traefik to stack for pr={pr_number}: {exc}"
-            ) from exc
-
-        for net_name, aliases in original_networks.items():
-            try:
-                client.networks.get(net_name).connect(
-                    new_container,
-                    aliases=aliases or None,
-                )
-            except (NotFound, DockerException) as exc:
-                raise DockerServiceError(
-                    f"Failed to reconnect recreated web container to network "
-                    f"'{net_name}' for pr={pr_number}: {exc}"
-                ) from exc
-
-        logger.info(
-            "Attached Traefik to stack web container %s (pr=%d)",
-            new_container.id[:12],
-            pr_number,
-        )
-        return (
-            "https://"
-            + preview_hostname(pr_number, self._settings.traefik_domain, repo_scope)
-        )
-
-    def _clone_repo_sync(
-        self,
-        repository: str,
-        branch: str,
-        commit_sha: str,
-        dest: Path,
-    ) -> Path:
-        """Clone a repo branch at a commit into dest. Runs in thread pool.
-
-        Shells out to ``git`` directly with the minimal subprocess env:
-        GitPython always merges ``os.environ`` into the child env, which
-        would hand backend secrets to git and anything it spawns.
-        """
-        if commit_sha.startswith("-") or branch.startswith("-"):
-            raise DockerServiceError(
-                "Refusing to clone: branch/commit must not start with '-'"
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                check=True,
+                capture_output=True,
+                timeout=timeout,
+                env=_subprocess_env(self._settings),
             )
-        env = _subprocess_env(self._settings)
-        steps = (
-            (
-                "Failed to clone repository",
-                [
-                    "git", "clone", "--depth", "1", f"--branch={branch}",
-                    "--", repository, str(dest),
-                ],
-            ),
-            (
-                f"Failed to checkout commit {commit_sha}",
-                ["git", "-C", str(dest), "checkout", "--detach", commit_sha],
-            ),
-        )
-        for failure, cmd in steps:
-            try:
-                subprocess.run(
-                    cmd,
-                    check=True,
-                    capture_output=True,
-                    timeout=GIT_TIMEOUT,
-                    env=env,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise DockerServiceError(
-                    f"{failure}: timed out after {GIT_TIMEOUT}s"
-                ) from exc
-            except subprocess.CalledProcessError as exc:
-                detail = _redact_url_credentials(
-                    _sanitize_process_output(exc.stderr)
-                )
-                raise DockerServiceError(f"{failure}: {detail}") from exc
-            except OSError as exc:
-                raise DockerServiceError(f"{failure}: {exc}") from exc
-        return dest
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"{what} timed out after {timeout}s",
+                output=(exc.stdout or b"") + (exc.stderr or b""),
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            raise DockerServiceError(
+                f"{what} failed (exit {exc.returncode})",
+                output=(exc.stdout or b"") + (exc.stderr or b""),
+            ) from exc
+        except OSError as exc:
+            raise DockerServiceError(f"{what} could not run: {exc}") from exc
 
-    async def clone_repo(
+    def normalize_compose(
         self,
-        repository: str,
-        branch: str,
-        commit_sha: str,
-        dest: Path,
-    ) -> Path:
-        """Clone the PR branch at a commit into dest, returning the path."""
+        project: str,
+        compose_file: Path,
+        checkout: Path,
+        env_file: Path | None = None,
+    ) -> dict[str, Any]:
+        """``docker compose config --format json`` for the user's file."""
+        result = self._run_compose(
+            [*self._compose_cmd(project, [compose_file], env_file),
+             "config", "--format", "json"],
+            checkout,
+            COMPOSE_CONFIG_TIMEOUT,
+            "docker compose config",
+        )
+        try:
+            model = json.loads(result.stdout.decode(errors="replace") or "null")
+        except ValueError as exc:
+            raise DockerServiceError(
+                "docker compose config returned invalid JSON",
+                output=result.stdout,
+            ) from exc
+        if not isinstance(model, dict):
+            raise DockerServiceError("docker compose config returned no project")
+        return model
+
+    def _prepare_compose_sync(
+        self,
+        checkout: Path,
+        project: str,
+        repo_full_name: str,
+        env_file: Path | None = None,
+    ) -> tuple[Path, dict[str, Any]]:
+        """Resolve + police the compose project. Runs in thread pool.
+
+        Pass 1 (raw YAML) rejects ``include``/cross-file ``extends`` etc.
+        before Compose resolves anything; pass 2 is the allowlist over the
+        normalized model. Trusted repos skip both. Exactly one service
+        must carry ``ephemeral.web=true`` either way.
+        """
+        compose_file = resolve_compose_file(checkout, self._settings.default_port)
+        trusted = self._is_trusted(repo_full_name)
+        if not trusted:
+            self._enforce_compose_privilege_policy(compose_file, repo_full_name)
+        model = self.normalize_compose(project, compose_file, checkout, env_file)
+        if trusted:
+            logger.info(
+                "Compose policy skipped: %s is on the trusted repo allowlist",
+                repo_full_name,
+            )
+        else:
+            violations = normalized_policy_violations(
+                model, checkout, self._settings
+            )
+            if violations:
+                raise DockerServiceError(
+                    "Compose project rejected by the preview policy: "
+                    + "; ".join(violations)
+                )
+        web_service_name(model)
+        return compose_file, model
+
+    async def prepare_compose(
+        self,
+        checkout: Path,
+        project: str,
+        repo_full_name: str,
+        env_file: Path | None = None,
+    ) -> tuple[Path, dict[str, Any]]:
         return await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(),
-            self._clone_repo_sync,
-            repository,
-            branch,
-            commit_sha,
-            dest,
+            self._prepare_compose_sync,
+            checkout,
+            project,
+            repo_full_name,
+            env_file,
         )
 
-    def _build_image_at(self, repo_path: Path, commit_sha: str) -> str:
-        """Build an image from an existing checkout. Runs in thread pool."""
-        client = self._get_client()
-        image_tag = f"ephemeral-preview:{_safe_tag(commit_sha)}"
+    def _compose_build_sync(
+        self, project: str, files: list[Path], cwd: Path, env_file: Path | None
+    ) -> None:
+        self._run_compose(
+            [*self._compose_cmd(project, files, env_file), "build"],
+            cwd,
+            COMPOSE_BUILD_TIMEOUT,
+            "docker compose build",
+        )
+
+    async def compose_build(
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None = None,
+    ) -> None:
+        """Build every service image. A failure leaves running containers
+        of the previous good build untouched (R9)."""
+        await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(),
+            self._compose_build_sync,
+            project,
+            files,
+            cwd,
+            env_file,
+        )
+
+    def _compose_up_sync(
+        self, project: str, files: list[Path], cwd: Path, env_file: Path | None
+    ) -> None:
+        wait = int(self._settings.preview_ready_timeout)
+        self._run_compose(
+            [
+                *self._compose_cmd(project, files, env_file),
+                "up", "-d", "--remove-orphans", "--wait", "--wait-timeout", str(wait),
+            ],
+            cwd,
+            wait + COMPOSE_UP_MARGIN,
+            "docker compose up",
+        )
+
+    async def compose_up_wait(
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None = None,
+    ) -> None:
+        """``up -d --remove-orphans --wait``: replaces changed containers
+        in place (upsert) and waits for running/healthy."""
+        await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(),
+            self._compose_up_sync,
+            project,
+            files,
+            cwd,
+            env_file,
+        )
+
+    async def wait_ready(self, hostname: str, timeout: float | None = None) -> None:
+        """HTTP probe through Traefik until the preview answers (< 500).
+
+        Traefik's own "404 page not found" (router not loaded yet) does
+        not count as ready.
+        """
+        timeout = float(
+            self._settings.preview_ready_timeout if timeout is None else timeout
+        )
+        url = self._settings.traefik_internal_url.rstrip("/") + "/"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last = "no response"
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            while True:
+                try:
+                    response = await client.get(url, headers={"Host": hostname})
+                    traefik_404 = (
+                        response.status_code == 404
+                        and response.text.strip() == _TRAEFIK_NOT_FOUND
+                    )
+                    if response.status_code < 500 and not traefik_404:
+                        logger.info(
+                            "Preview %s ready (HTTP %d)", hostname, response.status_code
+                        )
+                        return
+                    last = f"HTTP {response.status_code}"
+                except httpx.HTTPError as exc:
+                    last = type(exc).__name__
+                if loop.time() >= deadline:
+                    raise DockerServiceError(
+                        f"preview did not become ready: {last} from {hostname} "
+                        f"after {int(timeout)}s"
+                    )
+                await asyncio.sleep(READY_POLL_INTERVAL)
+
+    # --- PR checkout (B1) ------------------------------------------------
+
+    def _run_git(
+        self,
+        cmd: list[str],
+        env: dict[str, str],
+        timeout: int,
+        failure: str,
+        token: str | None,
+    ) -> str:
         try:
-            image, build_logs = client.images.build(
-                path=str(repo_path),
-                tag=image_tag,
-                rm=True,
+            result = subprocess.run(
+                cmd, check=True, capture_output=True, timeout=timeout, env=env
             )
-            for chunk in build_logs:
-                if "stream" in chunk:
-                    logger.debug("build: %s", chunk["stream"].strip())
-            return image_tag
-        except DockerException as exc:
+        except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
-                f"Failed to build Docker image: {exc}"
+                f"{failure}: timed out after {timeout}s"
             ) from exc
+        except subprocess.CalledProcessError as exc:
+            detail = scrub_secrets(_sanitize_process_output(exc.stderr), token)
+            raise DockerServiceError(f"{failure}: {detail}") from exc
+        except OSError as exc:
+            raise DockerServiceError(
+                f"{failure}: {scrub_secrets(str(exc), token)}"
+            ) from exc
+        return result.stdout.decode(errors="replace")
 
-    def _build_image_sync(
+    def _fetch_pr_head_sync(
         self,
-        repository: str,
-        branch: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
         commit_sha: str,
-        repo_path: Path | None = None,
-    ) -> str:
-        """Build a Docker image, cloning first unless repo_path given.
+        dest: Path,
+        token: str | None = None,
+    ) -> Path:
+        """Fetch ``refs/pull/<n>/head`` from the BASE repo into ``dest``.
 
-        Runs in thread pool.
+        Works for forks (the ref lives in the base repo) and private repos
+        (installation token as an env-only ``http.extraHeader``). Raises
+        SupersededError when the fetched head is not ``commit_sha``.
         """
-        if repo_path is not None:
-            return self._build_image_at(Path(repo_path), commit_sha)
+        if not commit_sha:
+            raise DockerServiceError("Refusing to fetch: event has no head SHA")
+        if commit_sha.startswith("-"):
+            raise DockerServiceError(
+                "Refusing to fetch: commit must not start with '-'"
+            )
+        for part in (owner, repo):
+            if not _GITHUB_NAME_RE.fullmatch(part or ""):
+                raise DockerServiceError(
+                    f"Refusing to fetch: invalid repository name {part!r}"
+                )
+        pr = int(pr_number)
+        url = (
+            f"{self._settings.github_git_base_url.rstrip('/')}/{owner}/{repo}.git"
+        )
+        env = {**_subprocess_env(self._settings), "GIT_CONFIG_NOSYSTEM": "1"}
+        fetch_env = {**env, **git_auth_env(token)} if token else env
+        dest = Path(dest)
+        git_dir = ["git", "-C", str(dest)]
+        self._run_git(
+            ["git", "init", "-q", str(dest)], env, GIT_STEP_TIMEOUT,
+            "Failed to initialize checkout", token,
+        )
+        self._run_git(
+            [*git_dir, "fetch", "--depth=1", "--no-tags", url,
+             f"+refs/pull/{pr}/head:{PR_REF}"],
+            fetch_env, FETCH_TIMEOUT, f"Failed to fetch refs/pull/{pr}/head", token,
+        )
+        head = self._run_git(
+            [*git_dir, "rev-parse", PR_REF], env, GIT_STEP_TIMEOUT,
+            "Failed to resolve fetched PR head", token,
+        ).strip().lower()
+        if head != commit_sha.strip().lower():
+            raise SupersededError(commit_sha, head)
+        self._run_git(
+            [*git_dir, "-c", "advice.detachedHead=false", "checkout", "-q",
+             "--detach", PR_REF],
+            env, GIT_STEP_TIMEOUT, f"Failed to checkout {commit_sha[:12]}", token,
+        )
+        return dest
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            clone_dir = Path(tmpdir) / "repo"
-            clone_dir = self._clone_repo_sync(repository, branch, commit_sha, clone_dir)
-            return self._build_image_at(clone_dir, commit_sha)
-
-    async def build_image(
+    async def fetch_pr_head(
         self,
-        repository: str,
-        branch: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
         commit_sha: str,
-        *,
-        repo_path: Path | None = None,
-    ) -> str:
-        """Build a Docker image for a preview environment.
-
-        When ``repo_path`` is given, an existing checkout is used and
-        no clone is performed.
-        """
+        dest: Path,
+        token: str | None = None,
+    ) -> Path:
+        """Fetch + verify + checkout the PR head (see ``_fetch_pr_head_sync``)."""
         return await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(),
             partial(
-                self._build_image_sync,
-                repository,
-                branch,
-                commit_sha,
-                repo_path,
+                self._fetch_pr_head_sync,
+                owner, repo, pr_number, commit_sha, dest, token,
             ),
         )
 
-    def _start_container_sync(
-        self,
-        image: str,
-        container_name: str,
-        traefik_labels: dict[str, str],
-        pr_number: int,
-    ) -> str:
-        """Start a preview container. Runs in thread pool."""
-        client = self._get_client()
-        port = self._settings.default_port
-        try:
-            container = client.containers.run(
-                image,
-                name=container_name,
-                labels=traefik_labels,
-                detach=True,
-                network=NETWORK_NAME,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"],
-                read_only=True,
-                user="1000:1000",
-                pids_limit=100,
-                tmpfs={"/tmp": "size=64m"},
-                environment={"PORT": str(port)},
-            )
-            logger.info(
-                "Started container %s (image=%s, pr=%d)",
-                container.short_id,
-                image,
-                pr_number,
-            )
-            return container.id
-        except DockerException as exc:
-            raise DockerServiceError(
-                f"Failed to start container: {exc}"
-            ) from exc
-
-    async def start_container(
-        self,
-        image: str,
-        container_name: str,
-        traefik_labels: dict[str, str],
-        pr_number: int = 0,
-    ) -> str:
-        """Start a preview container with Traefik labels."""
-        return await asyncio.get_running_loop().run_in_executor(
-            get_docker_executor(),
-            self._start_container_sync,
-            image,
-            container_name,
-            traefik_labels,
-            pr_number,
-        )
 
     def _stop_container_sync(self, container_id: str) -> None:
         """Stop and remove a preview container. Runs in thread pool.
@@ -1475,6 +1922,37 @@ class DockerService:
                 logger.info("Removed preview image %s", tag)
             except Exception as exc:  # noqa: BLE001 - best-effort cleanup
                 logger.info("Preview image %s not removed: %s", tag, exc)
+
+    def _remove_owned_container_sync(
+        self, container: Any, repo_full_name: str, pr_number: int
+    ) -> bool:
+        """Stop/remove ``container`` iff its labels prove it belongs to this
+        (repo, PR) preview: ``ephemeral.managed=true`` plus matching
+        ``ephemeral.repo``/``ephemeral.pr`` (plan §1.2). Runs in thread
+        pool. Returns False (and touches nothing) otherwise."""
+        labels = getattr(container, "labels", None) or {}
+        owned = isinstance(labels, dict) and (
+            labels.get("ephemeral.managed") == "true"
+            and labels.get("ephemeral.repo") == repo_full_name.strip().lower()
+            and labels.get("ephemeral.pr") == str(pr_number)
+        )
+        if not owned:
+            logger.warning(
+                "Refusing to remove container %s: ownership labels do not "
+                "match repo=%s pr=%d",
+                str(getattr(container, "id", ""))[:12],
+                repo_full_name,
+                pr_number,
+            )
+            return False
+        try:
+            container.stop(timeout=10)
+            container.remove(force=True, v=True)
+        except NotFound:
+            return False
+        except DockerException as exc:
+            raise DockerServiceError(f"Failed to remove container: {exc}") from exc
+        return True
 
     @staticmethod
     def _preview_image_tags(container: Any) -> list[str]:
@@ -1741,8 +2219,10 @@ class DockerService:
                 repo_full_name, f"ephemeral.pr={pr_number}"
             ):
                 try:
-                    self._stop_container_sync(container.id)
-                    removed += 1
+                    if self._remove_owned_container_sync(
+                        container, repo_full_name, pr_number
+                    ):
+                        removed += 1
                 except DockerServiceError:
                     logger.warning(
                         "Failed to remove labeled preview container %s "
@@ -1779,8 +2259,3 @@ class DockerService:
         return await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(), _collect
         )
-
-
-def _safe_tag(value: str) -> str:
-    """Sanitize a string for use as a Docker image tag."""
-    return re.sub(r"[^a-zA-Z0-9._-]", "", value)[:64]

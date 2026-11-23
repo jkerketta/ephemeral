@@ -16,6 +16,7 @@ from app.models import PreviewEnvironment
 from app.services.docker import (
     COMPOSE_FILES,
     NETWORK_NAME,
+    SUBPROCESS_ENV_KEYS,
     DockerService,
     DockerServiceError,
     find_compose_file,
@@ -91,6 +92,8 @@ class TestComposeUp:
 
         def fake_run(cmd, **kwargs):
             if "up" in cmd:
+                env = kwargs.pop("env")
+                assert set(env) == SUBPROCESS_ENV_KEYS
                 assert kwargs == {
                     "cwd": tmp_path,
                     "check": True,
@@ -690,7 +693,11 @@ class TestComposeDown:
             service.compose_down("ephemeral-pr-7")
 
         cmd = m.call_args.args[0]
-        assert cmd == ["docker", "compose", "-p", "ephemeral-pr-7", "down", "-v"]
+        assert cmd == [
+            "docker", "compose", "-p", "ephemeral-pr-7",
+            "down", "-v", "--rmi", "local", "--remove-orphans",
+        ]
+        assert set(m.call_args.kwargs["env"]) == SUBPROCESS_ENV_KEYS
 
     def test_down_passes_compose_file_when_given(
         self, settings: Settings, tmp_path: Path
@@ -706,7 +713,8 @@ class TestComposeDown:
 
         cmd = m.call_args.args[0]
         assert cmd == [
-            "docker", "compose", "-p", "proj", "-f", str(compose_file), "down", "-v",
+            "docker", "compose", "-p", "proj", "-f", str(compose_file),
+            "down", "-v", "--rmi", "local", "--remove-orphans",
         ]
 
     def test_raises_on_failure(self, settings: Settings, tmp_path: Path) -> None:

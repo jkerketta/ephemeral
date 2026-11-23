@@ -89,3 +89,18 @@ def _app_logs_reach_caplog() -> Generator[None, None, None]:
     app_logger.propagate = True
     yield
     app_logger.propagate = previous
+
+
+@pytest.fixture(autouse=True)
+def _default_notifier_is_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests must never reach api.github.com.
+
+    GitHubService defaults to StickyNotifier, whose HTTP calls bypass the
+    service-level mocks most tests use. Swap the default for the
+    LegacyNotifier (which routes through the mockable GitHubService API
+    methods); tests/test_sticky_notifier.py builds StickyNotifier directly.
+    """
+    from app.services import github as github_module
+    from app.services.notify import LegacyNotifier
+
+    monkeypatch.setattr(github_module, "StickyNotifier", LegacyNotifier)

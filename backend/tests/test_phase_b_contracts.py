@@ -59,3 +59,13 @@ async def test_legacy_notifier_is_best_effort() -> None:
     await n.failed(ctx, "why", "tail")
     await n.removed(ctx)
     assert gh.post_pr_comment.await_count == 2
+
+
+def test_production_default_notifier_is_sticky() -> None:
+    import importlib
+
+    import app.services.github as gh
+
+    src = importlib.util.find_spec("app.services.github").origin
+    assert "self.notifier: PreviewNotifier = StickyNotifier(self)" in open(src).read()
+    assert gh.StickyNotifier is not None

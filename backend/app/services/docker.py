@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 # Shared proxy network: previews attach here so Traefik (also on this
 # network) can route them. The name must match the explicit ``name:`` in
 # the root docker-compose.yml and providers.docker.network in
-# traefik/traefik.yml — Compose would otherwise create a per-project
+# the Traefik command in docker-compose.yml — Compose would otherwise create a per-project
 # prefixed network Traefik has no interface on.
 NETWORK_NAME = "ephemeral-proxy"
 # Control-plane network: the backend container and Postgres only.

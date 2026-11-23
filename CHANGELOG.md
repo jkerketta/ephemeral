@@ -3,6 +3,41 @@
 All notable changes to Ephemeral are documented here. Versions follow the
 `APP_VERSION` reported by `GET /health`.
 
+## Unreleased — Phase B: real end-to-end previews (2026-11-23)
+
+- **Private repos and forks (R2, R3, R4).** The PR head is fetched from the
+  base repo as `refs/pull/N/head` with an installation token passed only via
+  `GIT_CONFIG_*` env (never argv/`.git/config`, scrubbed from errors); the
+  fetched SHA must equal the event SHA, otherwise the job is skipped as
+  superseded.
+- **One compose pipeline (S2, S5, R9, R11, R12, R15).** Dockerfile-only repos
+  get a synthesized compose file. Policy runs twice: raw-YAML denylist, then
+  an allowlist on `docker compose config --format json` (also rejects
+  PR-set `traefik.*`/`com.docker.compose.*` labels). A generated override
+  file injects ownership labels, routing, hardening, `deploy.resources`
+  limits (`EPHEMERAL_PREVIEW_MEMORY/CPUS/PIDS`), `ports: !reset []` and
+  restart policy; `attach_traefik` recreate and the docker-py build/run path
+  are gone. `build` → `up --wait` → HTTP readiness probe through Traefik;
+  pushes rebuild in place and a failed build keeps the last good preview.
+  Compose interpolation ignores the checkout's `.env` (empty `--env-file`).
+  Backend image ships a digest-verified buildx plugin.
+- **PR feedback (R10).** One sticky comment edited in place (building →
+  ready/failed with reason + sanitized log tail → removed), commit status
+  `ephemeral/preview`, and GitHub Deployments (`preview/pr-N`).
+- **Trust policy (S6).** `EPHEMERAL_ALLOWED_OWNERS/REPOS`, fork policy
+  (`EPHEMERAL_FORK_PRS=deny|label|allow`, default `label`: a maintainer adds
+  `ephemeral:preview`), draft skipping; `synchronize` no longer tears down
+  first.
+- **Ingress (R1, S7, O4).** `EPHEMERAL_INGRESS=local|cloudflare-tunnel|acme`:
+  Traefik static config moved to compose `command:` args (`traefik.yml`
+  removed) with `websecure :443` + Let's Encrypt resolver, a `cloudflared`
+  profile, optional preview basic auth (`EPHEMERAL_PREVIEW_BASIC_AUTH`,
+  single-quote it in `.env`), and a startup warning when previews are public
+  without auth. Installer and CLI configure/validate ingress;
+  `ephemeral start --build`.
+- **Docs (O2).** `docs/GITHUB-APP.md` (required permissions incl.
+  Deployments + Commit statuses write) and `docs/INGRESS.md`.
+
 ## Unreleased — Phase A hotfixes (2026-11-23)
 
 Finding IDs refer to `docs/STATUS-2026-11-23.md`.

@@ -21,7 +21,7 @@ import jwt
 
 from app.config import Settings, get_settings
 from app.services import ingress
-from app.services.notify import LegacyNotifier, NotifyContext, PreviewNotifier
+from app.services.notify import NotifyContext, PreviewNotifier, StickyNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ class GitHubService:
         self._jwt_expires_at: float = 0.0
         self._installation_tokens: dict[int, _CachedToken] = {}
         # PR feedback goes ONLY through the notifier (plan §1.11).
-        self.notifier: PreviewNotifier = LegacyNotifier(self)
+        self.notifier: PreviewNotifier = StickyNotifier(self)
 
     def _load_private_key(self) -> str:
         """Load the RSA private key from disk."""

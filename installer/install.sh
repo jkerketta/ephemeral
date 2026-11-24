@@ -426,7 +426,11 @@ cat <<EOF
 
   Next steps:
 
-    1. Create and install the GitHub App: docs/GITHUB-APP.md
+    1. Create and install the GitHub App, either automatically:
+
+         ephemeral init --webhook-host ${WEBHOOK_HOST:-<webhook-host>}
+
+       or by hand: docs/GITHUB-APP.md
 
     2. ${EXPOSE_HINT}
 

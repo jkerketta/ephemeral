@@ -16,6 +16,7 @@ from app.models import PreviewEnvironment
 from app.services.docker import (
     COMPOSE_FILES,
     NETWORK_NAME,
+    SUBPROCESS_ENV_KEYS,
     DockerService,
     DockerServiceError,
     find_compose_file,
@@ -91,6 +92,8 @@ class TestComposeUp:
 
         def fake_run(cmd, **kwargs):
             if "up" in cmd:
+                env = kwargs.pop("env")
+                assert set(env) == SUBPROCESS_ENV_KEYS
                 assert kwargs == {
                     "cwd": tmp_path,
                     "check": True,
@@ -690,7 +693,11 @@ class TestComposeDown:
             service.compose_down("ephemeral-pr-7")
 
         cmd = m.call_args.args[0]
-        assert cmd == ["docker", "compose", "-p", "ephemeral-pr-7", "down", "-v"]
+        assert cmd == [
+            "docker", "compose", "-p", "ephemeral-pr-7",
+            "down", "-v", "--rmi", "local", "--remove-orphans",
+        ]
+        assert set(m.call_args.kwargs["env"]) == SUBPROCESS_ENV_KEYS
 
     def test_down_passes_compose_file_when_given(
         self, settings: Settings, tmp_path: Path
@@ -706,7 +713,8 @@ class TestComposeDown:
 
         cmd = m.call_args.args[0]
         assert cmd == [
-            "docker", "compose", "-p", "proj", "-f", str(compose_file), "down", "-v",
+            "docker", "compose", "-p", "proj", "-f", str(compose_file),
+            "down", "-v", "--rmi", "local", "--remove-orphans",
         ]
 
     def test_raises_on_failure(self, settings: Settings, tmp_path: Path) -> None:
@@ -1092,6 +1100,20 @@ class TestAttachTraefik:
         assert "tmpfs" not in kwargs
         assert kwargs["user"] == "node"  # original User preserved
 
+    def test_recreated_web_carries_repo_label(self, settings: Settings) -> None:
+        """Label-based teardown needs ephemeral.repo on stack web containers."""
+        web = _make_container("web-id", labels={"ephemeral.web": "true"})
+        mock_client = MagicMock()
+        mock_client.containers.get.side_effect = [web]
+        mock_client.containers.run.return_value = MagicMock()
+        service = DockerService(settings=settings)
+        service._client = mock_client
+        service.attach_traefik(["x"], 7, "scope", repo_full_name="Owner/Repo")
+
+        labels = mock_client.containers.run.call_args.kwargs["labels"]
+        assert labels["ephemeral.repo"] == "owner/repo"
+        assert labels["ephemeral.managed"] == "true"
+
     def test_hardened_default_when_no_label(self, settings: Settings) -> None:
         settings.traefik_domain = "ephemeral.local"
         settings.default_port = 3000
@@ -1298,7 +1320,8 @@ class TestServerSideHardenAllowlist:
 
 CLONE_DIR = Path("/tmp/ephemeral-test-clone")
 COMPOSE_FILE_PATH = CLONE_DIR / "compose.yaml"
-STACK_PROJECT = "ephemeral-pr-42-ownerrepo"
+STACK_PROJECT = "ephemeral-pr-42-owner-repo-b0a937"
+LEGACY_STACK_PROJECT = "ephemeral-pr-42-ownerrepo"
 
 
 def _make_docker_mock(*, compose_file: Path | None) -> MagicMock:
@@ -1387,7 +1410,7 @@ class TestCreatePreviewStackPath:
         )
         mock_docker._ensure_network.assert_awaited_once()
         mock_docker.attach_traefik.assert_called_once_with(
-            ["c1", "c2"], 42, "ownerrepo", repo_full_name="owner/repo"
+            ["c1", "c2"], 42, "owner-repo-b0a937", repo_full_name="owner/repo"
         )
         mock_docker.build_image.assert_not_called()
         mock_docker.start_container.assert_not_called()
@@ -1432,13 +1455,15 @@ class TestCreatePreviewStackPath:
 
         mock_docker = _make_docker_mock(compose_file=COMPOSE_FILE_PATH)
         mock_docker._db = MagicMock()
+        mock_docker._db.commit = AsyncMock()
         mock_docker.get_preview_by_pr = AsyncMock(return_value=None)
         mock_docker.compose_up = MagicMock(return_value=["c1", "c2"])
         mock_docker.attach_traefik = MagicMock(
             return_value="https://pr-42-ownerrepo.ephemeral.local"
         )
-        mock_docker.create_preview_record = AsyncMock(
-            side_effect=RuntimeError("db down")
+        # The "building" row persists; the post-provisioning write fails.
+        mock_docker.upsert_preview_record = AsyncMock(
+            side_effect=[None, RuntimeError("db down")]
         )
         mock_docker.update_preview_status = AsyncMock()
         mock_docker.compose_down = MagicMock()
@@ -1488,7 +1513,7 @@ class TestCreatePreviewStackPath:
         mock_docker.compose_up.assert_not_called()
         mock_docker.attach_traefik.assert_not_called()
         labels = mock_docker.start_container.call_args[0][2]
-        assert "traefik.http.routers.preview-ownerrepo-42.rule" in labels
+        assert "traefik.http.routers.preview-owner-repo-b0a937-42.rule" in labels
 
     @pytest.mark.asyncio
     async def test_sync_calls_are_offloaded_to_executor(
@@ -1565,8 +1590,12 @@ class TestTeardownStackBranch:
             )
 
         assert result["status"] == "torn_down"
-        # Repo-scoped project name, matching create_preview.
-        mock_docker.compose_down.assert_called_once_with(STACK_PROJECT)
+        # Repo-scoped project name, matching create_preview, plus the
+        # pre-2026-11-23 name so stacks created before the rename go too.
+        assert [c.args for c in mock_docker.compose_down.call_args_list] == [
+            (STACK_PROJECT,),
+            (LEGACY_STACK_PROJECT,),
+        ]
         mock_docker.stop_container.assert_not_called()
         mock_docker.delete_preview_record.assert_called_once_with(42, "owner/repo")
 

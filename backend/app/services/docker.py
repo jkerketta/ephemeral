@@ -8,19 +8,21 @@ for dynamic routing, and cleanup of expired environments.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
 import posixpath
 import re
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import docker
-import git
 import yaml
 from docker.errors import DockerException, NotFound
 from sqlalchemy import select
@@ -84,15 +86,34 @@ WEB_LABEL_VALUE = "true"
 HARDEN_LABEL_KEY = "ephemeral.harden"
 
 
+DNS_LABEL_MAX = 63
+
+
+def preview_host_label(pr_number: int, scope: str | None = None) -> str:
+    """First DNS label of a preview hostname: ``pr-<n>[-<scope>]``.
+
+    Always lowercase and at most 63 chars (RFC 1035 label limit). A
+    label that would overflow (only possible for an oversized caller-
+    supplied scope) is shortened deterministically, keeping a hash of
+    the full label so distinct inputs stay distinct.
+    """
+    label = f"pr-{pr_number}-{scope}" if scope else f"pr-{pr_number}"
+    label = label.lower()
+    if len(label) > DNS_LABEL_MAX:
+        digest = hashlib.sha1(  # noqa: S324 - naming hash, not security
+            label.encode("utf-8")
+        ).hexdigest()[:6]
+        label = f"{label[: DNS_LABEL_MAX - 7].rstrip('-')}-{digest}"
+    return label
+
+
 def preview_hostname(pr_number: int, domain: str, scope: str | None = None) -> str:
     """Build the preview hostname for a PR.
 
-    ``scope`` (a sanitized repo name) keeps hostnames unique per
-    (repo, PR) — PR numbers are only unique per repository.
+    ``scope`` (``github.preview_scope(owner/repo)``) keeps hostnames
+    unique per (repo, PR) — PR numbers are only unique per repository.
     """
-    if scope:
-        return f"pr-{pr_number}-{scope}.{domain}"
-    return f"pr-{pr_number}.{domain}"
+    return f"{preview_host_label(pr_number, scope)}.{domain}"
 
 
 def traefik_labels(
@@ -100,18 +121,29 @@ def traefik_labels(
     domain: str,
     port: int,
     scope: str | None = None,
+    repo_full_name: str | None = None,
 ) -> dict[str, str]:
-    """Build the per-preview Traefik label set for a preview environment.
+    """Build the per-preview label set (Traefik routing + ownership).
 
     Router/service names and Host rules are namespaced with ``scope`` so
     concurrent previews of different repos can never collide in Traefik.
+    ``ephemeral.managed``/``ephemeral.repo``/``ephemeral.pr`` are the
+    ownership labels teardown uses to find previews without a DB row.
     """
     router = (
-        f"preview-{scope}-{pr_number}" if scope else f"preview-{pr_number}"
+        f"preview-{scope}-{pr_number}".lower()
+        if scope
+        else f"preview-{pr_number}"
     )
-    return {
+    labels = {
+        "ephemeral.managed": "true",
         "ephemeral.preview": "true",
         "ephemeral.pr": str(pr_number),
+    }
+    if repo_full_name:
+        labels["ephemeral.repo"] = repo_full_name.strip().lower()
+    return {
+        **labels,
         "traefik.enable": "true",
         f"traefik.http.routers.{router}.rule": (
             f"Host(`{preview_hostname(pr_number, domain, scope)}`)"
@@ -196,14 +228,172 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 
 
+def _parse_image_created(value: Any) -> float | None:
+    """Parse docker-py's image ``Created`` into epoch seconds.
+
+    Accepts int/float epochs or ISO-8601 strings such as
+    ``2026-09-16T18:29:05.159194429Z`` (nanosecond fraction, ``Z``).
+    Returns None when unparseable.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    match = re.match(
+        r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", text
+    )
+    if not match:
+        return None
+    base, frac, tz = match.groups()
+    text = base + (f".{frac[:6]}" if frac else "") + tz
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+# --- Minimal subprocess environment (S1) ------------------------------------
+
+# Compose interpolates ``${VAR}`` from its own process environment, so
+# every docker/git subprocess gets an explicit, minimal env instead of
+# inheriting the backend's (GITHUB_WEBHOOK_SECRET, DATABASE_URL, ...).
+# HOME points at a dedicated empty dir so the backend user's ~/.docker
+# and ~/.gitconfig are never consulted.
+_SUBPROCESS_HOME = "/tmp/ephemeral-home"
+_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "DOCKER_HOST",
+        "DOCKER_BUILDKIT",
+        "COMPOSE_BAKE",
+        "GIT_TERMINAL_PROMPT",
+    }
+)
+GIT_TIMEOUT = 300
+_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
+
+
+def _subprocess_env(settings: Settings) -> dict[str, str]:
+    """Return the complete environment for compose/git subprocesses.
+
+    Only the keys in ``SUBPROCESS_ENV_KEYS``; nothing from the backend's
+    own environment leaks through except ``PATH``.
+    """
+    home = Path(_SUBPROCESS_HOME)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _link_cli_plugins(home)
+    return {
+        "PATH": os.environ.get("PATH") or _DEFAULT_PATH,
+        "HOME": str(home),
+        "DOCKER_HOST": settings.docker_host,
+        "DOCKER_BUILDKIT": "1",
+        "COMPOSE_BAKE": "false",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def _link_cli_plugins(home: Path) -> None:
+    """Expose only the real user's docker CLI plugins in the isolated HOME.
+
+    Docker Desktop (and per-user Linux installs) put the compose plugin
+    in ``~/.docker/cli-plugins``; without it ``docker compose`` is not a
+    command. Only that directory is linked — never ``config.json``
+    (registry credentials) or the rest of ``~/.docker``.
+    """
+    real_home = os.environ.get("HOME")
+    if not real_home:
+        return
+    source = Path(real_home) / ".docker" / "cli-plugins"
+    if not source.is_dir() or source.resolve() == (home / ".docker" / "cli-plugins").resolve():
+        return
+    target = home / ".docker" / "cli-plugins"
+    try:
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        if not target.is_symlink() and not target.exists():
+            target.symlink_to(source, target_is_directory=True)
+    except OSError:
+        logger.debug("Could not link docker CLI plugins into %s", home, exc_info=True)
+
+
+def _redact_url_credentials(text: str) -> str:
+    """Mask ``user:token@`` userinfo in URLs echoed by git errors."""
+    return _URL_CREDENTIALS_RE.sub("://***@", text)
+
+
 class DockerServiceError(Exception):
     """Base exception for Docker service errors."""
 
 
-# --- Compose privilege filter (CRITICAL-2) ----------------------------------
+# --- Compose privilege filter (CRITICAL-2, S2, S3) --------------------------
+#
+# Interim denylist over the raw YAML (the normalized-model allowlist is
+# Phase B). Every check fails closed: anything the filter cannot reason
+# about (other files, interpolated values, paths outside the checkout)
+# is rejected rather than assumed safe.
 
 _SOCK = "/var/run/docker.sock"
 _HOST_ROOT = "/"
+_TRUTHY = frozenset({"true", "yes", "y", "on", "1"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_URL_CONTEXT_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|git@)")
+# Keys whose values decide host exposure: a ``$`` there means the real
+# value is only known after Compose interpolates it, i.e. after this
+# filter ran (``privileged: ${P:-true}`` would otherwise pass).
+_INTERPOLATION_GUARDED_KEYS: tuple[str, ...] = (
+    "privileged",
+    "pid",
+    "ipc",
+    "uts",
+    "network_mode",
+    "userns_mode",
+    "cgroup",
+    "cap_add",
+    "devices",
+    "security_opt",
+    "volumes",
+    "secrets",
+    "configs",
+    "env_file",
+    "build",
+    "networks",
+    "ports",
+    "extends",
+    "deploy",
+    "oom_kill_disable",
+)
+_FORBIDDEN_SERVICE_KEYS: dict[str, str] = {
+    "sysctls": "kernel parameters cannot be changed",
+    "volumes_from": "mounting other containers' volumes is not allowed",
+    "runtime": "alternative container runtimes are not allowed",
+    "cgroup_parent": "custom cgroup parents are not allowed",
+    "device_cgroup_rules": "device access is not allowed",
+    "gpus": "device access is not allowed",
+    "external_links": "linking containers outside the stack is not allowed",
+}
+_FORBIDDEN_BUILD_KEYS: tuple[str, ...] = (
+    "additional_contexts",
+    "network",
+    "privileged",
+    "entitlements",
+    "secrets",
+    "ssh",
+    "extra_hosts",
+)
+_ALLOWED_SECURITY_OPTS = frozenset(
+    {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
+)
 
 
 def _normalized(path: str | None) -> str:
@@ -225,111 +415,424 @@ def _normalized(path: str | None) -> str:
 def _short_mount_parts(entry: str) -> tuple[str, str] | None:
     """Split a short-form volume ``src:dst[:mode]`` into (src, dst).
 
-    Returns None for named/anonymous volumes (no leading slash), which
-    are never host binds. Windows drive-letter paths don't occur on the
-    Linux daemon this service targets.
+    Returns None for anonymous volumes (a lone container path). Windows
+    drive-letter sources are handled by the caller.
     """
     parts = entry.split(":")
     if len(parts) < 2:
         return None
-    source, destination = parts[0], parts[1]
-    if not source.startswith("/") and not destination.startswith("/"):
-        return None
-    return source, destination
+    return parts[0], parts[1]
 
 
-def compose_privilege_violations(document: dict[str, Any]) -> list[str]:
-    """Return human-readable violations of the preview privilege policy.
+def _is_named_volume(source: str) -> bool:
+    """True iff a mount source names a volume rather than a host path."""
+    source = source.strip()
+    return bool(source) and not (
+        source.startswith(("/", ".", "~")) or "/" in source or "\\" in source
+    )
 
-    Rejects, per service: docker.sock mounts, host-root (or any absolute
-    host-path) bind mounts, privileged mode, host or numeric PID
-    namespaces, host networking, any ``devices`` entry, any ``cap_add``,
-    ``cgroup: host``, and ``userns_mode: host``. The checks apply to
-    every service (web and sidecar alike): hardening on recreate touches
-    only the web container, so sidecars must be filtered too. Everything
-    a PR's compose declares otherwise stays allowed.
-    """
-    violations: list[str] = []
-    services = document.get("services") or {}
-    for service_name, service in sorted(services.items()):
-        where = f"service '{service_name}'"
 
-        if service.get("privileged") is True:
-            violations.append(f"{where}: privileged: true")
+def _truthy(value: Any) -> bool:
+    """Compose-style boolean, including string spellings (``"true"``)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in _TRUTHY
 
-        pid = service.get("pid")
-        if pid is not None and str(pid).strip().lower() != "private":
-            # "host" shares the host PID table; numbers pin an arbitrary
-            # namespace value. Only "private" (or unset) is allowed.
+
+def _present(value: Any) -> bool:
+    """Set to anything other than null / an empty value."""
+    return value is not None and value not in ("", [], {})
+
+
+def _unsafe_path(path: str) -> bool:
+    """Absolute, home-relative, or ``..``-traversing path."""
+    stripped = path.strip()
+    if stripped.startswith(("/", "~", "\\")) or _WINDOWS_DRIVE_RE.match(
+        stripped
+    ):
+        return True
+    return ".." in re.split(r"[\\/]", stripped)
+
+
+def _escapes(base_dir: Path | None, relative: str) -> bool:
+    """True when ``relative`` resolves (symlinks included) outside base."""
+    if base_dir is None:
+        return False
+    root = base_dir.resolve()
+    try:
+        (root / relative).resolve().relative_to(root)
+    except ValueError:
+        return True
+    return False
+
+
+def _volume_violation(where: str, entry: Any) -> str | None:
+    """Return a violation for a service ``volumes`` entry, or None."""
+    if isinstance(entry, dict):
+        source = str(entry.get("source") or "")
+        target = str(entry.get("target") or "")
+        if "type" in entry:
+            mount_type = str(entry.get("type")).strip().lower()
+        else:
+            # No explicit type: classify by the source like short syntax
+            # (fail closed rather than assume "volume").
+            mount_type = (
+                "volume" if not source or _is_named_volume(source) else "bind"
+            )
+        if mount_type in ("volume", "tmpfs"):
+            return None
+        if mount_type != "bind":
+            return (
+                f"{where}: volume {entry} uses mount type '{mount_type}' "
+                "(only named volumes and tmpfs are allowed)"
+            )
+    else:
+        raw = str(entry)
+        if _WINDOWS_DRIVE_RE.match(raw):
+            source, target = raw, ""
+        else:
+            parsed = _short_mount_parts(raw)
+            if parsed is None:
+                return None  # anonymous volume
+            source, target = parsed
+            if _is_named_volume(source):
+                return None
+
+    norm_source, norm_target = _normalized(source), _normalized(target)
+    if norm_source == _SOCK or norm_target == _SOCK:
+        return f"{where}: mounts {entry}"
+    if norm_source == _HOST_ROOT or norm_source.startswith("/.."):
+        return f"{where}: bind-mounts the host root ({entry})"
+    if norm_source.startswith("/"):
+        # Only the web container gets its mounts stripped on recreate,
+        # so a sidecar would keep e.g. /etc/shadow for the stack's life.
+        return (
+            f"{where}: bind-mounts a host path ({entry}); "
+            "host-path binds are not allowed"
+        )
+    return (
+        f"{where}: bind-mounts {entry}; bind mounts are not allowed, "
+        "including relative ones (the daemon resolves them on the host, "
+        "not in the checkout) — use a named volume or tmpfs"
+    )
+
+
+def _env_file_paths(value: Any) -> list[str]:
+    """Flatten ``env_file`` (string, list of strings or ``{path: ...}``)."""
+    items = value if isinstance(value, list) else [value]
+    paths: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("path")
+        if item is not None:
+            paths.append(str(item))
+    return paths
+
+
+def _build_violations(
+    where: str, build: Any, base_dir: Path | None
+) -> list[str]:
+    """Violations for a service ``build`` (string or mapping form)."""
+    if build is None:
+        return []
+    if isinstance(build, str):
+        context, dockerfile, spec = build, None, {}
+    elif isinstance(build, dict):
+        spec = build
+        context = str(build.get("context") or ".")
+        dockerfile = build.get("dockerfile")
+    else:
+        return [f"{where}: build: {build!r} is not a valid build definition"]
+
+    violations = [
+        f"{where}: build.{key} is not allowed"
+        for key in _FORBIDDEN_BUILD_KEYS
+        if key in spec
+    ]
+    remote = bool(_URL_CONTEXT_RE.match(context.strip()))
+    if not remote and (_unsafe_path(context) or _escapes(base_dir, context)):
+        violations.append(
+            f"{where}: build context {context!r} is outside the checkout"
+        )
+    elif dockerfile is not None:
+        dockerfile = str(dockerfile)
+        context_dir = None if remote or base_dir is None else base_dir / context
+        if _unsafe_path(dockerfile) or _escapes(context_dir, dockerfile):
             violations.append(
-                f"{where}: pid: {pid} (only 'private' is allowed)"
+                f"{where}: build dockerfile {dockerfile!r} is outside the "
+                "checkout"
+            )
+    return violations
+
+
+def _namespace_violations(
+    where: str, service: dict[str, Any], service_names: set[str]
+) -> list[str]:
+    """pid/ipc/uts/network_mode/userns_mode/cgroup namespace checks."""
+    violations: list[str] = []
+
+    def _service_ref_ok(value: str) -> bool:
+        return value.startswith("service:") and (
+            value.split(":", 1)[1] in service_names
+        )
+
+    pid = service.get("pid")
+    if pid is not None and str(pid).strip().lower() != "private":
+        # "host" shares the host PID table; numbers pin an arbitrary
+        # namespace value. Only "private" (or unset) is allowed.
+        violations.append(f"{where}: pid: {pid} (only 'private' is allowed)")
+
+    ipc = service.get("ipc")
+    if ipc is not None:
+        value = str(ipc).strip()
+        if value.lower() not in ("private", "none") and not _service_ref_ok(
+            value
+        ):
+            violations.append(
+                f"{where}: ipc: {ipc} (only 'private', 'none' or "
+                "'service:<service in this file>' is allowed)"
             )
 
-        network_mode = service.get("network_mode")
-        if network_mode is not None and str(network_mode).lower() == "host":
+    uts = service.get("uts")
+    if _present(uts):
+        violations.append(f"{where}: uts: {uts} (host UTS is not allowed)")
+
+    network_mode = service.get("network_mode")
+    if network_mode is not None:
+        value = str(network_mode).strip()
+        if value.lower() == "host":
             violations.append(f"{where}: network_mode: host")
+        elif value.lower() != "none" and not _service_ref_ok(value):
+            violations.append(
+                f"{where}: network_mode: {network_mode} (only 'none' or "
+                "'service:<service in this file>' is allowed)"
+            )
+
+    cgroup = service.get("cgroup")
+    if cgroup is not None and str(cgroup).strip().lower() != "private":
+        violations.append(f"{where}: cgroup: {cgroup}")
+
+    userns_mode = service.get("userns_mode")
+    if _present(userns_mode):
+        violations.append(f"{where}: userns_mode: {userns_mode}")
+    return violations
+
+
+def _top_level_violations(document: dict[str, Any]) -> list[str]:
+    """include / secrets / configs / networks / volumes at top level."""
+    violations: list[str] = []
+    if _present(document.get("include")):
+        violations.append(
+            f"include: {document['include']} (included files are never "
+            "inspected by the privilege policy)"
+        )
+    for key in ("secrets", "configs"):
+        if _present(document.get(key)):
+            violations.append(
+                f"top-level {key}: {document[key]} (file- or environment-"
+                f"backed {key} are host mounts and are not allowed)"
+            )
+
+    for kind, default_driver in (("networks", "bridge"), ("volumes", "local")):
+        section = document.get(kind)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            violations.append(f"top-level {kind}: {section!r} is not a mapping")
+            continue
+        if "$" in str(section):
+            violations.append(
+                f"top-level {kind}: variable interpolation is not allowed "
+                f"in {kind}"
+            )
+        for name, config in section.items():
+            label = f"{kind[:-1]} '{name}'"
+            config = config or {}
+            if not isinstance(config, dict):
+                violations.append(f"{label}: {config!r} is not a mapping")
+                continue
+            external = config.get("external")
+            if isinstance(external, dict) or (
+                external is not None and _truthy(external)
+            ):
+                violations.append(
+                    f"{label}: external: {external} (external {kind} are "
+                    "not allowed)"
+                )
+            explicit = config.get("name")
+            if _present(explicit):
+                reserved = str(explicit).strip().lower().startswith("ephemeral")
+                violations.append(
+                    f"{label}: name: {explicit} ("
+                    + (
+                        "names starting with 'ephemeral' are reserved"
+                        if reserved
+                        else f"explicit names escape project scoping; "
+                        f"{kind} must stay project-local"
+                    )
+                    + ")"
+                )
+            driver = config.get("driver")
+            if driver is not None and str(driver).strip().lower() != (
+                default_driver
+            ):
+                violations.append(
+                    f"{label}: driver: {driver} (only the default "
+                    f"'{default_driver}' driver is allowed)"
+                )
+            if _present(config.get("driver_opts")):
+                violations.append(
+                    f"{label}: driver_opts: {config['driver_opts']} "
+                    "(driver options are not allowed)"
+                )
+    return violations
+
+
+def compose_privilege_violations(
+    document: dict[str, Any], base_dir: Path | None = None
+) -> list[str]:
+    """Return human-readable violations of the preview privilege policy.
+
+    Applies to every service (web and sidecar alike: hardening on
+    recreate touches only the web container). Rejected: docker.sock and
+    all bind mounts (absolute or relative), privileged mode, non-private
+    pid/ipc/cgroup, any uts/userns_mode, network_mode other than ``none``
+    or ``service:<local service>``, devices/cap_add/sysctls/gpus and
+    other host-access keys, host port publishing, non-``no-new-
+    privileges`` ``security_opt``, secrets/configs, ``include`` and
+    cross-file ``extends``, ``env_file``/``build`` paths outside the
+    checkout, forbidden build keys, ``$`` interpolation in security-
+    relevant keys, and external / explicitly-named / non-default-driver
+    networks and volumes. ``base_dir`` (the checkout) enables symlink-
+    aware containment checks for ``env_file`` and ``build`` paths.
+    """
+    violations = _top_level_violations(document)
+    services = document.get("services") or {}
+    if not isinstance(services, dict):
+        return [*violations, f"services: {services!r} is not a mapping"]
+    service_names = {str(name) for name in services}
+    networks = document.get("networks")
+    declared_networks = {"default"} | (
+        {str(name) for name in networks} if isinstance(networks, dict) else set()
+    )
+
+    for service_name, service in sorted(services.items(), key=lambda i: str(i[0])):
+        where = f"service '{service_name}'"
+        if service is None:
+            continue
+        if not isinstance(service, dict):
+            violations.append(f"{where}: {service!r} is not a mapping")
+            continue
+
+        interpolated = [
+            key
+            for key in _INTERPOLATION_GUARDED_KEYS
+            if key in service and "$" in str(service[key])
+        ]
+        for key in interpolated:
+            violations.append(
+                f"{where}: variable interpolation is not allowed in {key} "
+                f"({key}: {service[key]})"
+            )
+
+        if "privileged" in service and _truthy(service["privileged"]):
+            violations.append(f"{where}: privileged: {service['privileged']}")
+        if "oom_kill_disable" in service and _truthy(service["oom_kill_disable"]):
+            violations.append(f"{where}: oom_kill_disable: true")
+
+        violations.extend(_namespace_violations(where, service, service_names))
 
         devices = service.get("devices") or []
         if devices:
             violations.append(
                 f"{where}: devices: {devices} (no device access is allowed)"
             )
+        reservations = (
+            ((service.get("deploy") or {}).get("resources") or {}).get(
+                "reservations"
+            )
+            if isinstance(service.get("deploy"), dict)
+            else None
+        ) or {}
+        if isinstance(reservations, dict) and _present(
+            reservations.get("devices")
+        ):
+            violations.append(
+                f"{where}: deploy.resources.reservations.devices: "
+                f"{reservations['devices']} (no device access is allowed)"
+            )
 
         cap_add = service.get("cap_add") or []
         if cap_add:
-            # Simple deny-all: any added capability is privileged-
-            # equivalent on the host daemon (SYS_ADMIN is the classic
-            # escape hatch), and allowlisting "safe" caps is a losing
-            # game. Documented as deny-all.
+            # Deny-all: any added capability is privileged-equivalent on
+            # the host daemon (SYS_ADMIN is the classic escape hatch).
             violations.append(
                 f"{where}: cap_add: {cap_add} (no added capabilities "
                 "are allowed)"
             )
 
-        cgroup = service.get("cgroup")
-        if cgroup is not None and str(cgroup).strip().lower() == "host":
-            violations.append(f"{where}: cgroup: host")
+        for key, reason in _FORBIDDEN_SERVICE_KEYS.items():
+            if _present(service.get(key)):
+                violations.append(f"{where}: {key}: {service[key]} ({reason})")
 
-        userns_mode = service.get("userns_mode")
-        if userns_mode is not None and str(userns_mode).lower() == "host":
-            violations.append(f"{where}: userns_mode: host")
-
-        volumes = service.get("volumes") or []
-        for entry in volumes:
-            long_form = (
-                isinstance(entry, dict)
-                and str(entry.get("type", "volume")).lower() == "bind"
+        if _present(service.get("ports")):
+            violations.append(
+                f"{where}: ports: {service['ports']} (host port publishing "
+                "is not allowed; Traefik routes previews)"
             )
-            if isinstance(entry, dict):
-                source = str(entry.get("source") or "")
-                target = str(entry.get("target") or "")
-                is_bind = long_form
-            else:
-                parsed = _short_mount_parts(str(entry))
-                if parsed is None:
-                    continue
-                source, target = parsed
-                is_bind = True
 
-            if not is_bind:
-                continue
-            if _normalized(source) == _SOCK or _normalized(target) == _SOCK:
-                violations.append(f"{where}: mounts {entry}")
-            elif _normalized(source) == _HOST_ROOT or _normalized(
-                source
-            ).startswith("/.."):
+        security_opt = service.get("security_opt") or []
+        if not isinstance(security_opt, list):
+            security_opt = [security_opt]
+        for opt in security_opt:
+            if str(opt).strip().lower() not in _ALLOWED_SECURITY_OPTS:
                 violations.append(
-                    f"{where}: bind-mounts the host root ({entry})"
+                    f"{where}: security_opt: {opt} (only no-new-privileges "
+                    "is allowed)"
                 )
-            elif _normalized(source).startswith("/"):
-                # Any other absolute host-path bind: only the web
-                # container gets its mounts stripped on recreate, so a
-                # sidecar with e.g. /etc/shadow mounted keeps the host
-                # file for the stack's lifetime. Reject for all services.
+
+        for key in ("secrets", "configs"):
+            if _present(service.get(key)):
                 violations.append(
-                    f"{where}: bind-mounts a host path ({entry}); "
-                    "host-path binds are not allowed"
+                    f"{where}: {key}: {service[key]} (secrets/configs are "
+                    "host-backed mounts and are not allowed)"
                 )
+
+        extends = service.get("extends")
+        if isinstance(extends, dict) and "file" in extends:
+            violations.append(
+                f"{where}: extends.file: {extends['file']} (extending "
+                "services from other files is not allowed; they are never "
+                "inspected)"
+            )
+
+        if "env_file" in service:
+            for path in _env_file_paths(service["env_file"]):
+                if _unsafe_path(path) or _escapes(base_dir, path):
+                    violations.append(
+                        f"{where}: env_file {path!r} is outside the checkout"
+                    )
+
+        violations.extend(
+            _build_violations(where, service.get("build"), base_dir)
+        )
+
+        service_networks = service.get("networks")
+        if isinstance(service_networks, (dict, list)):
+            for net in service_networks:
+                if str(net) not in declared_networks:
+                    violations.append(
+                        f"{where}: networks: '{net}' is not declared under "
+                        "top-level networks (only project-local networks "
+                        "are allowed)"
+                    )
+
+        for entry in service.get("volumes") or []:
+            violation = _volume_violation(where, entry)
+            if violation:
+                violations.append(violation)
     return violations
 
 
@@ -410,15 +913,22 @@ class DockerService:
                 "compose document"
             )
 
-        violations = compose_privilege_violations(document)
+        violations = compose_privilege_violations(
+            document, base_dir=compose_file.parent
+        )
         if violations:
             detail = "; ".join(violations)
             raise DockerServiceError(
                 "Compose file rejected by the preview privilege policy "
-                f"({detail}). PR-supplied stacks may not mount host "
-                "paths or the Docker socket, run privileged, add "
-                "capabilities or devices, use host PIDs, cgroups, user "
-                "namespaces or networking, or bind-mount the host root."
+                f"({detail}). PR-supplied stacks may not use host "
+                "privileges or namespaces (privileged, pid, ipc, uts, "
+                "cgroup, userns, host networking), devices or added "
+                "capabilities, bind mounts (absolute or relative) or the "
+                "Docker socket, host port publishing, secrets/configs, "
+                "include or cross-file extends, env_file/build paths "
+                "outside the checkout, variable interpolation in "
+                "security-relevant keys, or external, explicitly named "
+                "or reserved networks and volumes."
             )
 
     def has_compose(self, repo_path: Path) -> bool:
@@ -452,6 +962,7 @@ class DockerService:
                 compose_file, repo_full_name
             )
 
+        env = _subprocess_env(self._settings)
         cmd_base = ["docker", "compose", "-p", project]
         if compose_file is not None:
             cmd_base += ["-f", str(compose_file)]
@@ -463,6 +974,7 @@ class DockerService:
                 check=True,
                 capture_output=True,
                 timeout=COMPOSE_TIMEOUT,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
@@ -483,6 +995,7 @@ class DockerService:
                 check=True,
                 capture_output=True,
                 timeout=60,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
@@ -508,7 +1021,10 @@ class DockerService:
         project: str,
         compose_file: Path | None = None,
     ) -> None:
-        """Tear down a Compose stack including volumes. Runs in thread pool.
+        """Tear down a Compose stack. Runs in thread pool.
+
+        Removes the stack's volumes, its locally built images (no image
+        leak per synchronize) and orphaned containers.
 
         When ``compose_file`` is given it is passed explicitly via ``-f``;
         otherwise Compose falls back to the project metadata stored on the
@@ -517,15 +1033,20 @@ class DockerService:
         down_cmd = ["docker", "compose", "-p", project]
         if compose_file is not None:
             down_cmd += ["-f", str(compose_file)]
-        down_cmd += ["down", "-v"]
+        down_cmd += ["down", "-v", "--rmi", "local", "--remove-orphans"]
         try:
             subprocess.run(
                 down_cmd,
                 check=True,
                 capture_output=True,
                 timeout=COMPOSE_TIMEOUT,
+                env=_subprocess_env(self._settings),
             )
-            logger.info("Compose project '%s' torn down with volumes", project)
+            logger.info(
+                "Compose project '%s' torn down with volumes and local "
+                "images",
+                project,
+            )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
                 f"docker compose down for project '{project}' timed out"
@@ -641,6 +1162,7 @@ class DockerService:
                     self._settings.traefik_domain,
                     port,
                     repo_scope,
+                    repo_full_name=repo_full_name,
                 ),
             },
             "detach": True,
@@ -736,25 +1258,50 @@ class DockerService:
         commit_sha: str,
         dest: Path,
     ) -> Path:
-        """Clone a repo branch at a commit into dest. Runs in thread pool."""
-        try:
-            repo = git.Repo.clone_from(
-                repository,
-                str(dest),
-                branch=branch,
-                depth=1,
-            )
-        except git.exc.GitCommandError as exc:
-            raise DockerServiceError(
-                f"Failed to clone repository: {exc}"
-            ) from exc
+        """Clone a repo branch at a commit into dest. Runs in thread pool.
 
-        try:
-            repo.git.checkout(commit_sha)
-        except git.exc.GitCommandError as exc:
+        Shells out to ``git`` directly with the minimal subprocess env:
+        GitPython always merges ``os.environ`` into the child env, which
+        would hand backend secrets to git and anything it spawns.
+        """
+        if commit_sha.startswith("-") or branch.startswith("-"):
             raise DockerServiceError(
-                f"Failed to checkout commit {commit_sha}: {exc}"
-            ) from exc
+                "Refusing to clone: branch/commit must not start with '-'"
+            )
+        env = _subprocess_env(self._settings)
+        steps = (
+            (
+                "Failed to clone repository",
+                [
+                    "git", "clone", "--depth", "1", f"--branch={branch}",
+                    "--", repository, str(dest),
+                ],
+            ),
+            (
+                f"Failed to checkout commit {commit_sha}",
+                ["git", "-C", str(dest), "checkout", "--detach", commit_sha],
+            ),
+        )
+        for failure, cmd in steps:
+            try:
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    timeout=GIT_TIMEOUT,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise DockerServiceError(
+                    f"{failure}: timed out after {GIT_TIMEOUT}s"
+                ) from exc
+            except subprocess.CalledProcessError as exc:
+                detail = _redact_url_credentials(
+                    _sanitize_process_output(exc.stderr)
+                )
+                raise DockerServiceError(f"{failure}: {detail}") from exc
+            except OSError as exc:
+                raise DockerServiceError(f"{failure}: {exc}") from exc
         return dest
 
     async def clone_repo(
@@ -891,19 +1438,55 @@ class DockerService:
         )
 
     def _stop_container_sync(self, container_id: str) -> None:
-        """Stop and remove a preview container. Runs in thread pool."""
+        """Stop and remove a preview container. Runs in thread pool.
+
+        Refuses containers lacking the ``ephemeral.preview=true`` label so
+        a tampered DB row cannot point teardown at traefik/the backend.
+        After removal, the preview image is removed best-effort.
+        """
         client = self._get_client()
         try:
             container = client.containers.get(container_id)
+            labels = getattr(container, "labels", None) or {}
+            if not isinstance(labels, dict) or (
+                labels.get("ephemeral.preview") != "true"
+            ):
+                logger.warning(
+                    "Refusing to remove non-preview container %s",
+                    container_id[:12],
+                )
+                raise DockerServiceError(
+                    f"refusing to remove non-preview container {container_id[:12]}"
+                )
+            image_tags = self._preview_image_tags(container)
             container.stop(timeout=10)
             container.remove(force=True)
             logger.info("Stopped and removed container %s", container_id[:12])
         except NotFound:
             logger.warning("Container %s not found, already removed", container_id[:12])
+            return
         except DockerException as exc:
             raise DockerServiceError(
                 f"Failed to stop container: {exc}"
             ) from exc
+        for tag in image_tags:
+            try:
+                client.images.remove(tag)
+                logger.info("Removed preview image %s", tag)
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                logger.info("Preview image %s not removed: %s", tag, exc)
+
+    @staticmethod
+    def _preview_image_tags(container: Any) -> list[str]:
+        """Return ``ephemeral-preview:`` tags of the container's image."""
+        try:
+            tags = container.image.tags or []
+        except Exception:  # noqa: BLE001 - image metadata is optional
+            return []
+        return [
+            t for t in tags
+            if isinstance(t, str) and t.startswith("ephemeral-preview:")
+        ]
 
     async def stop_container(self, container_id: str) -> None:
         """Stop and remove a preview container."""
@@ -911,7 +1494,7 @@ class DockerService:
             get_docker_executor(), self._stop_container_sync, container_id
         )
 
-    async def sweep_stale_images(self, max_age_days: int = 7) -> list[str]:
+    async def sweep_stale_images(self, max_age_days: int = 3) -> list[str]:
         """Delete ``ephemeral``-prefixed images older than the cutoff.
 
         Every synchronize mints a new SHA-tagged image and teardown never
@@ -934,7 +1517,12 @@ class DockerService:
                 ]
                 if not tags:
                     continue  # unrelated image (or dangling, unattributable)
-                created = float((image.attrs or {}).get("Created", 0))
+                created = _parse_image_created((image.attrs or {}).get("Created"))
+                if created is None:
+                    logger.debug(
+                        "Skipping image %s: unparseable Created attr", tags
+                    )
+                    continue
                 if created > cutoff:
                     continue
                 for tag in tags:
@@ -995,6 +1583,7 @@ class DockerService:
         image_tag: str | None = None,
         preview_url: str | None = None,
         stack: bool = False,
+        status: str = "running",
     ) -> PreviewEnvironment:
         """Save a new preview environment record to the database."""
         record = PreviewEnvironment(
@@ -1006,7 +1595,7 @@ class DockerService:
             image_tag=image_tag,
             url=preview_url,
             stack=stack,
-            status="running",
+            status=status,
         )
         self._db.add(record)
         await self._db.flush()
@@ -1063,6 +1652,133 @@ class DockerService:
             logger.info(
                 "Deleted DB record for preview pr=%d repo=%s", pr_number, repo
             )
+
+    async def upsert_preview_record(
+        self,
+        pr_number: int,
+        repo: str,
+        *,
+        branch: str,
+        commit_sha: str,
+        status: str,
+        container_id: str | None = None,
+        image_tag: str | None = None,
+        preview_url: str | None = None,
+        stack: bool = False,
+    ) -> PreviewEnvironment:
+        """Create the (repo, pr) row or overwrite the existing one.
+
+        (repository, pr_number) is unique, so a create attempt reuses the
+        row left by an earlier attempt (``failed``/stale ``building``)
+        instead of inserting a duplicate.
+        """
+        record = await self.get_preview_by_pr(pr_number, repo)
+        if record is None:
+            return await self.create_preview_record(
+                pr_number=pr_number,
+                repo=repo,
+                branch=branch,
+                commit_sha=commit_sha,
+                container_id=container_id,
+                image_tag=image_tag,
+                preview_url=preview_url,
+                stack=stack,
+                status=status,
+            )
+        record.branch = branch
+        record.commit_sha = commit_sha
+        record.status = status
+        record.container_id = container_id
+        record.image_tag = image_tag
+        record.url = preview_url
+        record.stack = stack
+        await self._db.flush()
+        logger.info(
+            "Updated DB record for preview pr=%d repo=%s status=%s",
+            pr_number,
+            repo,
+            status,
+        )
+        return record
+
+    async def list_preview_records(self) -> list[PreviewEnvironment]:
+        """Return every tracked preview row (small table; callers filter)."""
+        result = await self._db.execute(select(PreviewEnvironment))
+        return list(result.scalars().all())
+
+    def _labeled_preview_containers(self, repo_full_name: str, *extra: str) -> list[Any]:
+        """Containers (running or not) carrying Ephemeral ownership labels
+        for ``repo_full_name``. Runs in thread pool."""
+        client = self._get_client()
+        filters = [
+            "ephemeral.managed=true",
+            f"ephemeral.repo={repo_full_name.strip().lower()}",
+            *extra,
+        ]
+        try:
+            return client.containers.list(all=True, filters={"label": filters})
+        except DockerException as exc:
+            raise DockerServiceError(
+                f"Failed to list labeled previews: {exc}"
+            ) from exc
+
+    async def remove_labeled_previews(
+        self, repo_full_name: str, pr_number: int
+    ) -> int:
+        """Stop/remove every container labeled as this (repo, PR)'s preview.
+
+        Teardown fallback when no DB row exists (e.g. the row was lost to a
+        crash or a failed commit): containers are matched on
+        ``ephemeral.managed=true`` + ``ephemeral.repo`` + ``ephemeral.pr``,
+        never on name, so another repo's preview can never be touched.
+        Returns the number of containers removed; per-container failures
+        are logged and skipped.
+        """
+
+        def _remove() -> int:
+            removed = 0
+            for container in self._labeled_preview_containers(
+                repo_full_name, f"ephemeral.pr={pr_number}"
+            ):
+                try:
+                    self._stop_container_sync(container.id)
+                    removed += 1
+                except DockerServiceError:
+                    logger.warning(
+                        "Failed to remove labeled preview container %s "
+                        "(repo=%s pr=%d)",
+                        str(container.id)[:12],
+                        repo_full_name,
+                        pr_number,
+                        exc_info=True,
+                    )
+            if removed:
+                logger.info(
+                    "Removed %d labeled preview container(s) for repo=%s pr=%d",
+                    removed,
+                    repo_full_name,
+                    pr_number,
+                )
+            return removed
+
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), _remove
+        )
+
+    async def labeled_pr_numbers(self, repo_full_name: str) -> set[int]:
+        """PR numbers that have labeled preview containers for a repo."""
+
+        def _collect() -> set[int]:
+            numbers: set[int] = set()
+            for container in self._labeled_preview_containers(repo_full_name):
+                raw = (container.labels or {}).get("ephemeral.pr", "")
+                if raw.isdigit():
+                    numbers.add(int(raw))
+            return numbers
+
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), _collect
+        )
 
 
 def _safe_tag(value: str) -> str:

@@ -608,14 +608,14 @@ class TestPreviewLifecycleStubs:
             )
             labels_pr20 = mock_docker.start_container.call_args[0][2]
 
-        assert "traefik.http.routers.preview-ownerrepo-10.rule" in labels_pr10
+        assert "traefik.http.routers.preview-owner-repo-b0a937-10.rule" in labels_pr10
         assert (
-            "traefik.http.services.preview-ownerrepo-10.loadbalancer.server.port"
+            "traefik.http.services.preview-owner-repo-b0a937-10.loadbalancer.server.port"
             in labels_pr10
         )
-        assert "traefik.http.routers.preview-ownerrepo-20.rule" in labels_pr20
+        assert "traefik.http.routers.preview-owner-repo-b0a937-20.rule" in labels_pr20
         assert (
-            "traefik.http.services.preview-ownerrepo-20.loadbalancer.server.port"
+            "traefik.http.services.preview-owner-repo-b0a937-20.loadbalancer.server.port"
             in labels_pr20
         )
         assert "traefik.http.routers.preview.rule" not in labels_pr10
@@ -675,10 +675,10 @@ class TestPreviewLifecycleStubs:
             if key.endswith(".rule")
         }
 
-        assert rules == {"preview-ownerrepo-a-7", "preview-ownerrepo-b-7"}
+        assert rules == {"preview-owner-repo-a-412897-7", "preview-owner-repo-b-eb530a-7"}
         assert hosts == {
-            "Host(`pr-7-ownerrepo-a.ephemeral.local`)",
-            "Host(`pr-7-ownerrepo-b.ephemeral.local`)",
+            "Host(`pr-7-owner-repo-a-412897.ephemeral.local`)",
+            "Host(`pr-7-owner-repo-b-eb530a.ephemeral.local`)",
         }
 
 
@@ -710,9 +710,10 @@ class TestConcurrencyGuard:
                 return mock
             return None
 
-        async def fake_create_preview_record(**kwargs):
+        async def fake_upsert_preview_record(*args, **kwargs):
             await asyncio.sleep(0)
-            state["record_exists"] = True
+            if kwargs.get("status") == "running":
+                state["record_exists"] = True
 
         async def fake_build_image(*args, **kwargs):
             await asyncio.sleep(0)
@@ -727,12 +728,13 @@ class TestConcurrencyGuard:
 
         mock_docker = MagicMock()
         mock_docker._db = MagicMock()  # truthy — activates idempotency path
+        mock_docker._db.commit = AsyncMock()
         mock_docker.clone_repo = AsyncMock(return_value=tmp_path / "repo")
         mock_docker.has_compose = MagicMock(return_value=False)
         mock_docker.get_compose_file = MagicMock(return_value=None)
         mock_docker.get_compose_file.__name__ = "get_compose_file"
         mock_docker.get_preview_by_pr = AsyncMock(side_effect=fake_get_preview_by_pr)
-        mock_docker.create_preview_record = AsyncMock(side_effect=fake_create_preview_record)
+        mock_docker.upsert_preview_record = AsyncMock(side_effect=fake_upsert_preview_record)
         mock_docker.build_image = AsyncMock(side_effect=fake_build_image)
         mock_docker._ensure_network = AsyncMock(side_effect=fake_ensure_network)
         mock_docker.start_container = AsyncMock(side_effect=fake_start_container)
@@ -749,8 +751,12 @@ class TestConcurrencyGuard:
         assert mock_docker.start_container.call_count == 1, (
             f"Expected 1 container start, got {mock_docker.start_container.call_count}"
         )
-        assert mock_docker.create_preview_record.call_count == 1, (
-            f"Expected 1 DB record, got {mock_docker.create_preview_record.call_count}"
+        running_writes = [
+            c for c in mock_docker.upsert_preview_record.call_args_list
+            if c.kwargs.get("status") == "running"
+        ]
+        assert len(running_writes) == 1, (
+            f"Expected 1 running DB record, got {len(running_writes)}"
         )
 
     @pytest.mark.asyncio

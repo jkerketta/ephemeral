@@ -136,6 +136,24 @@ run_check() {
   fi
 }
 
+# --- check_host_disk_free -----------------------------------------------------
+# At least 10 GB free where Docker stores data (the dev host ran out of disk).
+# shellcheck disable=SC2329
+check_host_disk_free() {
+  local path="/" free_kb
+  [[ "$(uname -s)" == "Darwin" ]] && path="${HOME}"
+  free_kb="$(df -Pk "${path}" | awk 'NR==2 {print $4}')"
+  if [[ -z "${free_kb}" ]]; then
+    printf 'could not determine free disk space for %s' "${path}"
+    return 1
+  fi
+  if [[ "${free_kb}" -lt 10485760 ]]; then
+    printf 'only %d MB free on %s (need >= 10 GB)' "$((free_kb / 1024))" "${path}"
+    return 1
+  fi
+  printf '%d GB free on %s' "$((free_kb / 1024 / 1024))" "${path}"
+}
+
 # --- check_stack_up -----------------------------------------------------------
 # All three stack services exist and are running.
 # shellcheck disable=SC2329
@@ -225,8 +243,9 @@ asyncio.run(main())")"; then
 }
 
 # --- check_traefik_api --------------------------------------------------------
-# Traefik API responds. Tries the insecure endpoint on :8080 first, then an
-# api@internal router via the web entrypoint. Prints the endpoint that worked.
+# Traefik API responds. :8080 is no longer published by the stack, so this
+# tries it only for operators who re-published it, then the api@internal
+# router via the web entrypoint. Prints the endpoint that worked.
 # shellcheck disable=SC2329
 check_traefik_api() {
   local body
@@ -238,8 +257,10 @@ check_traefik_api() {
     printf 'api@internal routed %s' "${body}"
     return 0
   fi
-  printf 'API unreachable on :8080 and via Host %s; traefik.yml needs api.insecure=true or an api@internal router' "${DOMAIN}"
-  return 1
+  # The default stack exposes no API (no :8080 publish, no api@internal
+  # router); that is a supported configuration, so note it rather than fail.
+  printf 'Traefik API not exposed (optional; add an api@internal router label, OPERATOR-RUNBOOK Step 1.4)'
+  return 0
 }
 
 # --- seeded fake preview (--with-preview) -------------------------------------
@@ -353,6 +374,7 @@ check_leftover_scan() {
 }
 
 main() {
+  run_check "host-disk-free" check_host_disk_free
   run_check "stack-up-running" check_stack_up
   run_check "backend-health-via-traefik" check_backend_health
   run_check "docker-daemon-from-backend" check_docker_from_backend

@@ -139,20 +139,31 @@ def _on_background_done(
         )
 
 
+def _spawn_tracked(
+    coro: Any, *, repository_full_name: str | None, pr_number: int | None
+) -> None:
+    """Run ``coro`` in a tracked background task (drained on shutdown)."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(
+        functools.partial(
+            _on_background_done,
+            repository_full_name=repository_full_name,
+            pr_number=pr_number,
+        )
+    )
+
+
 def _spawn_pr_processing(event: WebhookEvent) -> None:
     """Process a PR event in a tracked background task.
 
     The per-(repo, pr) lock and idempotency checks live inside the
     pipeline itself, so serialization semantics are preserved here.
     """
-    task = asyncio.create_task(handle_pull_request(event))
-    _background_tasks.add(task)
-    task.add_done_callback(
-        functools.partial(
-            _on_background_done,
-            repository_full_name=event.repository_full_name,
-            pr_number=event.pr_number,
-        )
+    _spawn_tracked(
+        handle_pull_request(event),
+        repository_full_name=event.repository_full_name,
+        pr_number=event.pr_number,
     )
 
 
@@ -177,12 +188,20 @@ def parse_webhook_event(
     pr_number: int | None = None
     branch: str | None = None
     commit_sha: str | None = None
+    repositories: list[str] | None = None
 
     if event_type == "pull_request":
         pr_data = payload.get("pull_request", {})
         pr_number = pr_data.get("number")
         branch = pr_data.get("head", {}).get("ref")
         commit_sha = pr_data.get("head", {}).get("sha")
+    elif event_type == "installation":
+        repositories = _repo_names(payload.get("repositories"))
+    elif event_type == "installation_repositories":
+        repositories = _repo_names(payload.get("repositories_removed"))
+
+    account = installation.get("account") if isinstance(installation, dict) else None
+    account_login = account.get("login") if isinstance(account, dict) else None
 
     return WebhookEvent(
         event_type=event_type,
@@ -192,7 +211,22 @@ def parse_webhook_event(
         branch=branch,
         commit_sha=commit_sha,
         installation_id=installation_id,
+        account_login=account_login,
+        repositories=repositories,
     )
+
+
+def _repo_names(entries: Any) -> list[str] | None:
+    """``[{"full_name": "o/r"}, ...]`` -> ``["o/r", ...]``; None if absent."""
+    if not isinstance(entries, list):
+        return None
+    return [
+        entry["full_name"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("full_name"), str)
+        and "/" in entry["full_name"]
+    ]
 
 
 async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
@@ -220,7 +254,7 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
     async with async_session() as db:
         docker_service = DockerService(db_session=db)
 
-        if event.action == "opened":
+        if event.action in ("opened", "reopened"):
             result = await service.create_preview(
                 owner,
                 repo,
@@ -257,8 +291,84 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
     return {"status": "ignored", "message": f"Unhandled PR action: {event.action}"}
 
 
+async def teardown_installation_previews(
+    repositories: list[str] | None, account_login: str | None
+) -> int:
+    """Tear down every preview of the given repos (or of an account).
+
+    With a non-empty ``repositories`` list, targets are those repos' DB
+    rows plus any labeled preview containers without a row. Without one,
+    every DB row whose owner equals ``account_login`` (case-insensitive)
+    is targeted — an account has at most one installation per app. Each
+    teardown is committed on its own and a failure never stops the rest.
+    Returns the number of previews torn down.
+    """
+    service = get_github_service()
+    wanted = {name.lower() for name in repositories or []}
+    owner = (account_login or "").lower()
+    # (lowercased repo, pr) -> (repo as stored/sent, pr)
+    targets: dict[tuple[str, int], tuple[str, int]] = {}
+
+    async with async_session() as db:
+        docker_service = DockerService(db_session=db)
+        for row in await docker_service.list_preview_records():
+            key = row.repository.lower()
+            if wanted:
+                matches = key in wanted
+            else:
+                matches = bool(owner) and key.split("/", 1)[0] == owner
+            if matches:
+                targets[(key, row.pr_number)] = (row.repository, row.pr_number)
+
+        for full_name in repositories or []:
+            try:
+                numbers = await docker_service.labeled_pr_numbers(full_name)
+            except Exception:  # noqa: BLE001 - discovery is best-effort
+                logger.warning(
+                    "Labeled preview discovery failed for repo=%s",
+                    full_name,
+                    exc_info=True,
+                )
+                continue
+            for number in numbers:
+                targets.setdefault(
+                    (full_name.lower(), number), (full_name, number)
+                )
+
+        torn_down = 0
+        for full_name, number in sorted(targets.values()):
+            repo_owner, repo_name = full_name.split("/", 1)
+            try:
+                result = await service.teardown_preview(
+                    repo_owner, repo_name, number, docker_service=docker_service
+                )
+                await db.commit()
+            except Exception:  # noqa: BLE001 - keep tearing the rest down
+                logger.exception(
+                    "Teardown failed for repo=%s pr=%d", full_name, number
+                )
+                await db.rollback()
+                continue
+            if result.get("status") == "torn_down":
+                torn_down += 1
+
+    logger.info(
+        "Installation teardown removed %d of %d preview(s) (account=%s)",
+        torn_down,
+        len(targets),
+        account_login,
+    )
+    return torn_down
+
+
 async def handle_installation(event: WebhookEvent) -> dict[str, str]:
-    """Handle installation webhook events."""
+    """Handle installation webhook events.
+
+    ``deleted``/``suspend`` revoke our access to every repo of the
+    installation, so their previews are torn down — in a tracked
+    background task (teardown is slow), while the event itself is still
+    acknowledged synchronously with 200.
+    """
     logger.info(
         "Installation event: action=%s installation_id=%s",
         event.action,
@@ -266,11 +376,58 @@ async def handle_installation(event: WebhookEvent) -> dict[str, str]:
     )
     if event.action == "created":
         return {"status": "processed", "message": "Installation registered"}
-    if event.action == "deleted":
-        return {"status": "processed", "message": "Installation removed"}
+    if event.action in ("deleted", "suspend"):
+        if not (event.repositories or event.account_login):
+            return {
+                "status": "processed",
+                "message": f"Installation {event.action}; nothing to tear down",
+            }
+        _spawn_tracked(
+            teardown_installation_previews(
+                event.repositories, event.account_login
+            ),
+            repository_full_name=f"installation:{event.installation_id}",
+            pr_number=None,
+        )
+        return {
+            "status": "processed",
+            "message": f"Installation {event.action}; preview teardown scheduled",
+        }
     return {
         "status": "ignored",
         "message": f"Unhandled installation action: {event.action}",
+    }
+
+
+async def handle_installation_repositories(
+    event: WebhookEvent,
+) -> dict[str, str]:
+    """Tear down previews of repos removed from the installation."""
+    logger.info(
+        "Installation repositories event: action=%s installation_id=%s",
+        event.action,
+        event.installation_id,
+    )
+    if event.action != "removed":
+        return {
+            "status": "ignored",
+            "message": (
+                f"Unhandled installation_repositories action: {event.action}"
+            ),
+        }
+    if not event.repositories:
+        return {"status": "processed", "message": "No removed repositories"}
+    _spawn_tracked(
+        teardown_installation_previews(event.repositories, None),
+        repository_full_name=",".join(event.repositories),
+        pr_number=None,
+    )
+    return {
+        "status": "processed",
+        "message": (
+            f"Preview teardown scheduled for "
+            f"{len(event.repositories)} removed repo(s)"
+        ),
     }
 
 
@@ -346,6 +503,8 @@ async def receive_webhook(
 
     if event_type == "installation":
         handler_result = await handle_installation(event)
+    elif event_type == "installation_repositories":
+        handler_result = await handle_installation_repositories(event)
     else:
         handler_result = {
             "status": "ignored",

@@ -44,9 +44,22 @@ class TestRootComposeTopology:
         proxy = self.compose["networks"]["ephemeral-proxy"]
         assert proxy.get("name") == "ephemeral-proxy"
 
-    def test_control_network_exists_and_is_unnamed(self) -> None:
-        """The control net is stack-internal; no external name needed."""
-        assert "ephemeral-control" in self.compose["networks"]
+    def test_control_network_is_named_and_internal(self) -> None:
+        """The backend strips previews from CONTROL_NETWORK_NAME; without an
+        explicit name Compose prefixes it and the strip never matches."""
+        control = self.compose["networks"]["ephemeral-control"]
+        assert control.get("name") == docker_module.CONTROL_NETWORK_NAME
+        assert control.get("internal") is True
+
+    def test_db_password_is_configurable_and_consistent(self) -> None:
+        db_pw = self._service("db")["environment"]["POSTGRES_PASSWORD"]
+        assert "${POSTGRES_PASSWORD" in db_pw
+        env = self._service("ephemeral")["environment"]
+        url = next(e for e in env if e.startswith("DATABASE_URL="))
+        assert "${POSTGRES_PASSWORD" in url
+
+    def test_traefik_does_not_publish_8080(self) -> None:
+        assert "8080:8080" not in self._service("traefik")["ports"]
 
     def test_traefik_sits_only_on_the_proxy_network(self) -> None:
         assert self._networks_of("traefik") == {"ephemeral-proxy"}

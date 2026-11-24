@@ -5,3 +5,4 @@ backend/.coverage
 # local task venvs
 .venv-task/
 *.pem
+secrets/

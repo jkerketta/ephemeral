@@ -3,6 +3,34 @@
 All notable changes to Ephemeral are documented here. Versions follow the
 `APP_VERSION` reported by `GET /health`.
 
+## Unreleased — Phase C: durability and operations (2026-11-24)
+
+- **Durable job queue (R17).** Webhooks record the delivery (DB-backed
+  replay protection) and enqueue `upsert`/`destroy` jobs in one transaction,
+  then return 202. A worker runs up to `EPHEMERAL_MAX_CONCURRENT_BUILDS`
+  jobs, never two for the same PR, coalesces superseded jobs, retries
+  unexpected errors with backoff (30 s/2 min/10 min, then `dead`) and
+  re-queues jobs interrupted by a restart.
+- **Reconciler (C2).** At startup and every `EPHEMERAL_RECONCILE_INTERVAL`
+  seconds: destroys orphaned `ephemeral.managed` containers, rebuilds
+  previews whose containers vanished, fails builds stuck by a restart,
+  expires previews idle longer than `EPHEMERAL_PREVIEW_TTL_HOURS` (default
+  168, with a PR comment), sweeps images, prunes build cache above
+  `EPHEMERAL_BUILD_CACHE_KEEP_GB` and old job/delivery rows.
+- **Caps and disk guard (C3).** `EPHEMERAL_MAX_PREVIEWS` (default 10) and
+  `EPHEMERAL_MIN_FREE_GB` (default 10) refuse new builds with a clear PR
+  message; rebuilds of a running preview are never capped.
+- **Ops (C4, O6).** Alembic migrations (`backend/migrations`, legacy installs
+  are stamped automatically); `/ready` (DB + Docker + config) and
+  `/metrics` (Prometheus), both served only to private/loopback clients.
+- **CLI (C5).** `ephemeral init` (creates the GitHub App via the manifest
+  flow and writes `.env` + key), `update`, `doctor`, `previews`, `destroy`,
+  `rebuild`, `jobs`, `reconcile`, `logs --preview`; admin entry point
+  `python -m app.admin` inside the backend.
+- **CI (C6).** `.github/workflows/ci.yml`: tests (95 % gate), lint, image
+  build and an end-to-end job (`scripts/e2e-local.sh`, see `docs/E2E.md`)
+  with a mock GitHub API, a local git daemon and a tiny fixture app.
+
 ## Unreleased — Phase B: real end-to-end previews (2026-11-23)
 
 - **Private repos and forks (R2, R3, R4).** The PR head is fetched from the

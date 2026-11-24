@@ -155,6 +155,70 @@ class Settings(BaseSettings):
     # Internal Traefik address the backend uses for the readiness probe.
     traefik_internal_url: str = "http://traefik:80"
 
+    # --- V2 Phase C (plan C1-C4) -------------------------------------
+    # Durable job worker: concurrent builds across distinct PRs (one job
+    # per PR at a time), poll interval, retry budget before "dead".
+    max_concurrent_builds: int = Field(
+        default=2,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_MAX_CONCURRENT_BUILDS", "MAX_CONCURRENT_BUILDS"
+        ),
+    )
+    worker_poll_interval: float = Field(
+        default=1.0,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_WORKER_POLL_INTERVAL", "WORKER_POLL_INTERVAL"
+        ),
+    )
+    job_max_attempts: int = Field(
+        default=3,
+        validation_alias=AliasChoices("EPHEMERAL_JOB_MAX_ATTEMPTS", "JOB_MAX_ATTEMPTS"),
+    )
+    # Caps, TTL and disk guard (C3).
+    max_previews: int = Field(
+        default=10,
+        validation_alias=AliasChoices("EPHEMERAL_MAX_PREVIEWS", "MAX_PREVIEWS"),
+    )
+    preview_ttl_hours: int = Field(
+        default=168,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_PREVIEW_TTL_HOURS", "PREVIEW_TTL_HOURS"
+        ),
+    )
+    min_free_gb: float = Field(
+        default=10.0,
+        validation_alias=AliasChoices("EPHEMERAL_MIN_FREE_GB", "MIN_FREE_GB"),
+    )
+    # Path whose filesystem is checked by the disk guard (the daemon's
+    # data root is not visible from the backend container; operators can
+    # mount it and point this at the mount).
+    disk_guard_path: str = Field(
+        default="/",
+        validation_alias=AliasChoices("EPHEMERAL_DISK_GUARD_PATH", "DISK_GUARD_PATH"),
+    )
+    build_cache_keep_gb: float = Field(
+        default=10.0,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_BUILD_CACHE_KEEP_GB", "BUILD_CACHE_KEEP_GB"
+        ),
+    )
+    # Reconciler loop period (C2); 0 disables the periodic loop (startup
+    # pass still runs).
+    reconcile_interval: float = Field(
+        default=300.0,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_RECONCILE_INTERVAL", "RECONCILE_INTERVAL"
+        ),
+    )
+    # Background loops (worker + reconciler) can be disabled for tests
+    # and one-off admin commands.
+    run_background_loops: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_RUN_BACKGROUND_LOOPS", "RUN_BACKGROUND_LOOPS"
+        ),
+    )
+
     @property
     def preview_domain(self) -> str:
         """Base domain for preview hostnames (alias of TRAEFIK_DOMAIN)."""

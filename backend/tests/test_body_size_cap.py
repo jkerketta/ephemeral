@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from queue_helpers import queue_db  # noqa: F401 - fixture
 
 from app.routers.webhook import MAX_WEBHOOK_BODY_BYTES, router
 
@@ -98,7 +99,7 @@ class TestContentSizeCap:
         assert pulls["n"] <= 6
 
     @pytest.mark.asyncio
-    async def test_valid_body_still_processed(self) -> None:
+    async def test_valid_body_still_processed(self, queue_db) -> None:  # type: ignore[no-untyped-def]
         from unittest.mock import AsyncMock, patch
 
         app = FastAPI()

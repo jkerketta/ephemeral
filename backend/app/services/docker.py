@@ -18,6 +18,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -30,7 +31,7 @@ import docker
 import httpx
 import yaml
 from docker.errors import DockerException, NotFound
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -238,6 +239,46 @@ def _subprocess_env(settings: Settings) -> dict[str, str]:
         "COMPOSE_BAKE": "false",
         "GIT_TERMINAL_PROMPT": "0",
     }
+
+
+# --- Disk guard (C3) --------------------------------------------------------
+
+_GB = 1024**3
+# Row statuses that occupy a preview slot (MAX_PREVIEWS cap, gauge).
+ACTIVE_STATUSES = ("building", "running")
+BUILDER_PRUNE_TIMEOUT = 300
+
+
+def disk_free_gb(path: str) -> float:
+    """Free space (GiB) on the filesystem holding ``path``."""
+    return shutil.disk_usage(path).free / _GB
+
+
+def disk_guard_reason(settings: Settings) -> str | None:
+    """Refusal reason when free disk is below ``min_free_gb``, else None.
+
+    Fails open (logs a warning) when the guard path cannot be inspected,
+    so a misconfigured ``EPHEMERAL_DISK_GUARD_PATH`` never blocks every
+    build; ``min_free_gb <= 0`` disables the guard.
+    """
+    threshold = settings.min_free_gb
+    if threshold <= 0:
+        return None
+    try:
+        free = disk_free_gb(settings.disk_guard_path)
+    except OSError as exc:
+        logger.warning(
+            "Disk guard cannot inspect %r (%s); guard skipped",
+            settings.disk_guard_path,
+            exc,
+        )
+        return None
+    if free < threshold:
+        return (
+            f"host disk low: {free:.1f} GB free (< {threshold:g} GB); "
+            "preview not built"
+        )
+    return None
 
 
 def _link_cli_plugins(home: Path) -> None:
@@ -1353,6 +1394,10 @@ PR_REF = "refs/ephemeral/pr"
 _GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 
 
+class AdmissionRefusedError(DockerServiceError):
+    """A build was refused before it started (disk guard, preview cap)."""
+
+
 class SupersededError(Exception):
     """The PR head moved past the event SHA: skip this job silently.
 
@@ -2179,6 +2224,17 @@ class DockerService:
         )
         return record
 
+    async def count_active_previews(self, *, exclude_id: str | None = None) -> int:
+        """Rows occupying a preview slot (building/running), for MAX_PREVIEWS."""
+        stmt = (
+            select(func.count())
+            .select_from(PreviewEnvironment)
+            .where(PreviewEnvironment.status.in_(ACTIVE_STATUSES))
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(PreviewEnvironment.id != exclude_id)
+        return int((await self._db.execute(stmt)).scalar_one())
+
     async def list_preview_records(self) -> list[PreviewEnvironment]:
         """Return every tracked preview row (small table; callers filter)."""
         result = await self._db.execute(select(PreviewEnvironment))
@@ -2258,4 +2314,80 @@ class DockerService:
 
         return await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(), _collect
+        )
+
+    # --- Reconciler support (C2) ----------------------------------------
+
+    async def list_managed_containers(self) -> list[dict[str, Any]]:
+        """Every ``ephemeral.managed=true`` container (all states).
+
+        Returns ``{"id", "repo", "pr", "project", "status"}`` dicts with
+        ``repo`` lowercased (the label contract) and ``pr`` an int, or
+        None when the label is missing/garbled. Raises
+        DockerServiceError when the daemon cannot be listed, so callers
+        never mistake "daemon down" for "no containers".
+        """
+
+        def _list() -> list[dict[str, Any]]:
+            client = self._get_client()
+            try:
+                containers = client.containers.list(
+                    all=True, filters={"label": ["ephemeral.managed=true"]}
+                )
+            except DockerException as exc:
+                raise DockerServiceError(
+                    f"Failed to list managed containers: {exc}"
+                ) from exc
+            out: list[dict[str, Any]] = []
+            for container in containers:
+                labels = container.labels or {}
+                raw_pr = str(labels.get("ephemeral.pr", ""))
+                out.append(
+                    {
+                        "id": container.id,
+                        "repo": str(labels.get("ephemeral.repo", "")).strip().lower(),
+                        "pr": int(raw_pr) if raw_pr.isdigit() else None,
+                        "project": labels.get("com.docker.compose.project"),
+                        "status": container.status,
+                    }
+                )
+            return out
+
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), _list
+        )
+
+    def _prune_build_cache_sync(self, keep_gb: float) -> None:
+        cmd = [
+            "docker",
+            "builder",
+            "prune",
+            "-f",
+            "--keep-storage",
+            f"{keep_gb:g}GB",
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                timeout=BUILDER_PRUNE_TIMEOUT,
+                env=_subprocess_env(self._settings),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DockerServiceError(
+                f"docker builder prune timed out after {BUILDER_PRUNE_TIMEOUT}s"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            raise DockerServiceError(
+                f"docker builder prune failed: "
+                f"{_sanitize_process_output(exc.stderr)}"
+            ) from exc
+        except OSError as exc:
+            raise DockerServiceError(f"docker builder prune could not run: {exc}") from exc
+
+    async def prune_build_cache(self, keep_gb: float) -> None:
+        """``docker builder prune -f --keep-storage <keep_gb>GB``."""
+        await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._prune_build_cache_sync, keep_gb
         )

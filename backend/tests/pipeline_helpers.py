@@ -47,4 +47,5 @@ def wire_pipeline(
     docker.stop_container = AsyncMock()
     docker.compose_down = MagicMock()
     docker.remove_labeled_previews = AsyncMock(return_value=0)
+    docker.count_active_previews = AsyncMock(return_value=0)
     return docker

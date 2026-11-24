@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,8 +11,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
+from queue_helpers import all_jobs, queue_db  # noqa: F401 - fixture
+
 from app.routers.webhook import handle_pull_request, parse_webhook_event, router
 from app.schemas import WebhookEvent
+
+# Every request that passes signature checks records its delivery and
+# enqueues jobs in the (per-test SQLite) database.
+pytestmark = pytest.mark.usefixtures("queue_db")
 
 
 @pytest.fixture
@@ -34,16 +39,6 @@ def async_client_factory():
             transport=ASGITransport(app=app), base_url="http://test"
         )
     return _factory
-
-
-async def _drain_background_tasks() -> None:
-    """Wait for spawned background processing tasks to finish."""
-    from app.routers.webhook import _background_tasks
-
-    pending = [t for t in list(_background_tasks) if not t.done()]
-    if pending:
-        await asyncio.gather(*pending)
-    _background_tasks.clear()
 
 
 @pytest.fixture
@@ -131,7 +126,6 @@ class TestWebhookEndpoint:
                         "Content-Type": "application/json",
                     },
                 )
-                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
         assert response.status_code == 202
@@ -199,7 +193,7 @@ class TestWebhookEndpoint:
     async def test_pr_synchronize_event(
         self, async_client_factory, webhook_secret: bytes
     ) -> None:
-        """Should accept and background-process synchronize events."""
+        """Should accept synchronize events for queued processing."""
         payload = b'{"action": "synchronize", "pull_request": {"number": 5, "head": {"ref": "feat", "sha": "def"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
@@ -219,7 +213,6 @@ class TestWebhookEndpoint:
                         "Content-Type": "application/json",
                     },
                 )
-                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
         assert response.status_code == 202
@@ -228,7 +221,7 @@ class TestWebhookEndpoint:
     async def test_pr_closed_event(
         self, async_client_factory, webhook_secret: bytes
     ) -> None:
-        """Should accept and background-process closed events."""
+        """Should accept closed events for queued processing."""
         payload = b'{"action": "closed", "pull_request": {"number": 3, "head": {"ref": "fix", "sha": "ghi"}}, "repository": {"full_name": "o/r"}}'
         sig = _sign_payload(payload, webhook_secret)
 
@@ -248,7 +241,6 @@ class TestWebhookEndpoint:
                         "Content-Type": "application/json",
                     },
                 )
-                await _drain_background_tasks()
             mock_handler.assert_called_once()
 
         assert response.status_code == 202
@@ -298,8 +290,8 @@ class TestHandlePullRequest:
     """Tests for the handle_pull_request handler function."""
 
     @pytest.mark.asyncio
-    async def test_opened_action_creates_preview(self) -> None:
-        """Should create preview on PR opened."""
+    async def test_opened_action_enqueues_upsert(self, queue_db) -> None:
+        """PR opened enqueues an upsert job; nothing is built inline."""
         event = WebhookEvent(
             event_type="pull_request",
             action="opened",
@@ -308,33 +300,26 @@ class TestHandlePullRequest:
             branch="feature/test",
             commit_sha="abc123",
         )
-
-        mock_docker_service = MagicMock()
-        mock_docker_service._db = MagicMock()
-        mock_docker_service.get_preview_by_pr = AsyncMock(return_value=None)
-
         mock_github_service = MagicMock()
-        mock_github_service.create_preview = AsyncMock(
-            return_value={"status": "created", "preview_url": "https://pr-42.test"}
-        )
+        mock_github_service.create_preview = AsyncMock()
 
-        with (
-            patch("app.routers.webhook.get_github_service", return_value=mock_github_service),
-            patch("app.routers.webhook.async_session") as mock_session_ctx,
-            patch("app.routers.webhook.DockerService", return_value=mock_docker_service),
+        with patch(
+            "app.routers.webhook.get_github_service",
+            return_value=mock_github_service,
         ):
-            mock_session = AsyncMock()
-            mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
-
             result = await handle_pull_request(event)
 
-            assert result["status"] == "created"
-            mock_github_service.create_preview.assert_called_once()
+        assert result == {"status": "queued", "message": "upsert job queued"}
+        mock_github_service.create_preview.assert_not_called()
+        [job] = await all_jobs(queue_db)
+        assert (job.kind, job.repository, job.pr_number) == (
+            "upsert", "owner/repo", 42,
+        )
+        assert (job.branch, job.sha) == ("feature/test", "abc123")
 
     @pytest.mark.asyncio
-    async def test_closed_action_tears_down_preview(self) -> None:
-        """Should teardown preview on PR closed."""
+    async def test_closed_action_enqueues_destroy(self, queue_db) -> None:
+        """PR closed enqueues a destroy job."""
         event = WebhookEvent(
             event_type="pull_request",
             action="closed",
@@ -344,27 +329,11 @@ class TestHandlePullRequest:
             commit_sha="abc123",
         )
 
-        mock_docker_service = MagicMock()
-        mock_docker_service._db = MagicMock()
+        result = await handle_pull_request(event)
 
-        mock_github_service = MagicMock()
-        mock_github_service.teardown_preview = AsyncMock(
-            return_value={"status": "torn_down", "message": "Removed"}
-        )
-
-        with (
-            patch("app.routers.webhook.get_github_service", return_value=mock_github_service),
-            patch("app.routers.webhook.async_session") as mock_session_ctx,
-            patch("app.routers.webhook.DockerService", return_value=mock_docker_service),
-        ):
-            mock_session = AsyncMock()
-            mock_session_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-            mock_session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
-
-            result = await handle_pull_request(event)
-
-            assert result["status"] == "torn_down"
-            mock_github_service.teardown_preview.assert_called_once()
+        assert result == {"status": "queued", "message": "destroy job queued"}
+        [job] = await all_jobs(queue_db)
+        assert (job.kind, job.pr_number) == ("destroy", 42)
 
     @pytest.mark.asyncio
     async def test_missing_data_returns_ignored(self) -> None:

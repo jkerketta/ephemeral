@@ -1,6 +1,5 @@
 """Ephemeral - PR sandbox orchestrator."""
 
-import asyncio
 import json
 import logging
 import logging.config
@@ -12,7 +11,8 @@ from fastapi import FastAPI
 from app.config import Settings, get_settings
 from app.database import engine, init_db
 from app.readiness import is_configured
-from app.routers import health, webhook
+from app.routers import health, metrics, webhook
+from app.services import reconciler, worker
 from app.services.docker import DockerService, shutdown_docker_executor
 
 
@@ -101,27 +101,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - never block boot on housekeeping
         logger.warning("Stale image sweep failed at startup", exc_info=True)
 
+    if get_settings().run_background_loops:
+        await worker.start()
+        await reconciler.start()
+
     yield
 
-    # Drain in-flight background builds before tearing down the engine:
-    # disposing under live sessions orphans half-built stacks and loses
-    # commit statuses/comments. Done-but-unreaped tasks (their loop may
-    # be gone) are skipped — only live work needs draining.
-    background = {t for t in webhook._background_tasks if not t.done()}
-    if background:
-        logger.info(
-            "Shutdown: waiting up to %.0fs for %d in-flight webhook "
-            "task(s)",
-            SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
-            len(background),
-        )
-        _done, pending = await asyncio.wait(
-            background, timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS
-        )
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+    await reconciler.stop(timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+    # The worker drains in-flight jobs (requeueing any it must cancel)
+    # before the engine is disposed under them.
+    await worker.stop(timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
 
     await engine.dispose()
     shutdown_docker_executor()
@@ -149,6 +138,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if expose_docs else None,
     )
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(webhook.router)
     return app
 

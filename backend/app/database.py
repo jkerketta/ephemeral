@@ -88,6 +88,7 @@ _LATE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("log_tail", "ALTER TABLE preview_environments ADD COLUMN log_tail TEXT"),
     ("comment_id", "ALTER TABLE preview_environments ADD COLUMN comment_id BIGINT"),
     ("deployment_id", "ALTER TABLE preview_environments ADD COLUMN deployment_id BIGINT"),
+    ("last_push_at", "ALTER TABLE preview_environments ADD COLUMN last_push_at TIMESTAMP WITH TIME ZONE"),
 )
 
 

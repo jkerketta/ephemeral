@@ -45,6 +45,8 @@ def _set_test_env(
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-hmac")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", _session_pem_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///test.db")
+    # Worker/reconciler loops stay off unless a test opts in.
+    monkeypatch.setenv("EPHEMERAL_RUN_BACKGROUND_LOOPS", "false")
     readiness.reset_validation()
     get_settings.cache_clear()
     yield

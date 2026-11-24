@@ -13,6 +13,7 @@ from app.config import Settings, get_settings
 from app.database import engine, init_db
 from app.readiness import is_configured
 from app.routers import health, webhook
+from app.services import reconciler, worker
 from app.services.docker import DockerService, shutdown_docker_executor
 
 
@@ -101,7 +102,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - never block boot on housekeeping
         logger.warning("Stale image sweep failed at startup", exc_info=True)
 
+    if get_settings().run_background_loops:
+        await worker.start()
+        await reconciler.start()
+
     yield
+
+    await reconciler.stop(timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+    await worker.stop(timeout=SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
 
     # Drain in-flight background builds before tearing down the engine:
     # disposing under live sessions orphans half-built stacks and loses

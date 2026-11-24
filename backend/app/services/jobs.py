@@ -13,10 +13,12 @@ before acting on an upsert.
 
 from __future__ import annotations
 
-from sqlalchemy import update
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Job
+from app.models import Delivery, Job
 
 JOB_KINDS = ("upsert", "destroy")
 PENDING, RUNNING, DONE, SUPERSEDED, DEAD = (
@@ -68,3 +70,23 @@ async def enqueue(
     session.add(job)
     await session.flush()
     return job
+
+
+DELIVERY_TTL = timedelta(hours=24)
+
+
+async def prune_deliveries(
+    session: AsyncSession, older_than: timedelta = DELIVERY_TTL
+) -> int:
+    """Delete replay-protection rows older than ``older_than``.
+
+    Called periodically by the reconciler; the caller commits. Returns
+    the number of rows removed.
+    """
+    cutoff = datetime.now(timezone.utc) - older_than
+    result = await session.execute(
+        delete(Delivery)
+        .where(Delivery.received_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount or 0

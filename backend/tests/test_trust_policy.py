@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from queue_helpers import all_jobs, queue_db  # noqa: F401 - fixture
 
 from app.config import Settings
 from app.routers import webhook
@@ -328,55 +329,58 @@ class TestIsMaintainer:
 
 
 @pytest.fixture
-def stack() -> Any:
+def stack(queue_db: Any) -> Any:
+    """Routing enqueues jobs (plan C1); the pipeline is never called inline."""
     github = MagicMock()
-    github.create_preview = AsyncMock(return_value={"status": "created"})
-    github.teardown_preview = AsyncMock(
-        return_value={"status": "torn_down", "message": "removed"}
-    )
-    session = AsyncMock()
-    session_ctx = MagicMock()
-    session_ctx.return_value.__aenter__ = AsyncMock(return_value=session)
-    session_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
-    with (
-        patch("app.routers.webhook.get_github_service", return_value=github),
-        patch("app.routers.webhook.async_session", session_ctx),
-        patch("app.routers.webhook.DockerService", return_value=MagicMock()),
-    ):
+    github.create_preview = AsyncMock()
+    github.teardown_preview = AsyncMock()
+    github.queue = queue_db
+    with patch("app.routers.webhook.get_github_service", return_value=github):
         yield github
+    github.create_preview.assert_not_awaited()
+    github.teardown_preview.assert_not_awaited()
+
+
+async def _queued(stack: Any) -> list[tuple[str, str | None, str | None]]:
+    """(kind, branch, sha) of every pending job."""
+    return [
+        (job.kind, job.branch, job.sha)
+        for job in await all_jobs(stack.queue)
+        if job.status == "pending"
+    ]
+
+
+UPSERT = ("upsert", "feat", "abc")
+DESTROY_JOB = ("destroy", None, None)
 
 
 class TestRouting:
     @pytest.mark.asyncio
     async def test_synchronize_upserts_without_teardown(self, stack: Any) -> None:
         result = await handle_pull_request(_event("synchronize"))
-        assert result["status"] == "created"
-        stack.create_preview.assert_awaited_once()
-        stack.teardown_preview.assert_not_awaited()
+        assert result["status"] == "queued"
+        assert await _queued(stack) == [UPSERT]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["opened", "reopened", "ready_for_review"])
     async def test_build_actions_create(self, stack: Any, action: str) -> None:
         await handle_pull_request(_event(action))
-        stack.create_preview.assert_awaited_once()
-        args = stack.create_preview.call_args.args
-        assert args[:5] == ("acme", "web", 7, "feat", "abc")
-        stack.teardown_preview.assert_not_awaited()
+        [job] = await all_jobs(stack.queue)
+        assert (job.repository, job.pr_number) == ("acme/web", 7)
+        assert await _queued(stack) == [UPSERT]
 
     @pytest.mark.asyncio
     async def test_converted_to_draft_destroys(self, stack: Any) -> None:
         result = await handle_pull_request(_event("converted_to_draft", draft=True))
-        assert result == {"status": "torn_down", "message": "removed"}
-        stack.teardown_preview.assert_awaited_once()
-        stack.create_preview.assert_not_awaited()
+        assert result == {"status": "queued", "message": "destroy job queued"}
+        assert await _queued(stack) == [DESTROY_JOB]
 
     @pytest.mark.asyncio
     async def test_ignored_touches_nothing(self, stack: Any) -> None:
         result = await handle_pull_request(_event("opened", is_fork=True))
         assert result["status"] == "ignored"
         assert "label" in result["message"]
-        stack.create_preview.assert_not_awaited()
-        stack.teardown_preview.assert_not_awaited()
+        assert await _queued(stack) == []
 
     @pytest.mark.asyncio
     async def test_fork_label_by_maintainer_builds(self, stack: Any) -> None:
@@ -386,7 +390,7 @@ class TestRouting:
         ) as check:
             await handle_pull_request(event)
         check.assert_awaited_once_with(stack, "acme", "web", "bob")
-        stack.create_preview.assert_awaited_once()
+        assert await _queued(stack) == [UPSERT]
 
     @pytest.mark.asyncio
     async def test_fork_label_by_non_maintainer_ignored(self, stack: Any) -> None:
@@ -396,12 +400,12 @@ class TestRouting:
         ):
             result = await handle_pull_request(event)
         assert result["status"] == "ignored"
-        stack.create_preview.assert_not_awaited()
+        assert await _queued(stack) == []
 
     @pytest.mark.asyncio
     async def test_fork_unlabeled_destroys(self, stack: Any) -> None:
         await handle_pull_request(_event("unlabeled", is_fork=True, label=LABEL))
-        stack.teardown_preview.assert_awaited_once()
+        assert await _queued(stack) == [DESTROY_JOB]
 
     @pytest.mark.asyncio
     async def test_allowlist_blocks_build(
@@ -413,7 +417,7 @@ class TestRouting:
         get_settings.cache_clear()
         result = await handle_pull_request(_event("opened"))
         assert result["status"] == "ignored"
-        stack.create_preview.assert_not_awaited()
+        assert await _queued(stack) == []
 
 
 # ---------------------------------------------------------------------------

@@ -51,7 +51,11 @@ async def test_enqueue_rejects_unknown_kind(sessions) -> None:
     await engine.dispose()
 
 
-async def test_stub_lifecycle_and_metrics_exist() -> None:
+async def test_stub_lifecycle_and_metrics_exist(sessions, monkeypatch) -> None:
+    engine, factory = sessions
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(worker, "async_session", factory)
     await worker.start()
     await worker.stop()
     await reconciler.start()

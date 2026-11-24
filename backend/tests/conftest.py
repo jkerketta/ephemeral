@@ -47,6 +47,9 @@ def _set_test_env(
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///test.db")
     # Worker/reconciler loops stay off unless a test opts in.
     monkeypatch.setenv("EPHEMERAL_RUN_BACKGROUND_LOOPS", "false")
+    # Disk guard off by default: the test host's free space must never
+    # refuse pipeline tests (test_caps_and_disk_guard.py opts back in).
+    monkeypatch.setenv("EPHEMERAL_MIN_FREE_GB", "0")
     readiness.reset_validation()
     get_settings.cache_clear()
     yield

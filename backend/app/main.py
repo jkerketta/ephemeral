@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from app.config import Settings, get_settings
 from app.database import engine, init_db
 from app.readiness import is_configured
-from app.routers import health, webhook
+from app.routers import health, metrics, webhook
 from app.services import reconciler, worker
 from app.services.docker import DockerService, shutdown_docker_executor
 
@@ -157,6 +157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if expose_docs else None,
     )
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(webhook.router)
     return app
 

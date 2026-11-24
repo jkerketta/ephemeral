@@ -6,53 +6,78 @@ Ephemeral listens for GitHub pull-request webhooks, builds the branch into a Doc
 
 ## Quick start
 
-Install from a checkout (macOS and Linux, requires Docker):
+Requirements: macOS or Linux with Docker Engine and Compose v2, and a GitHub
+account or org that you can create a GitHub App on.
 
-```bash
-git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh
-```
+1. **Choose how reviewers reach previews** ([`docs/INGRESS.md`](./docs/INGRESS.md)):
 
-Then:
+   | `EPHEMERAL_INGRESS` | Preview links | Use when |
+   |---|---|---|
+   | `cloudflare-tunnel` (recommended) | `https://pr-<n>-<repo>.<domain>` | behind NAT. You need a domain on Cloudflare and a tunnel token. |
+   | `acme` | `https://pr-<n>-<repo>.<domain>` | a public host with ports 80 and 443 open (Let's Encrypt) |
+   | `local` | `http://pr-<n>-<repo>.<domain>` | one machine or a LAN (e.g. `127.0.0.1.sslip.io`) |
 
-```bash
-ephemeral start
-```
+   Also pick a **webhook host** for GitHub, e.g. `ephemeral.example.com`.
+2. **Create a private GitHub App** with the permissions and events listed
+   in [`docs/GITHUB-APP.md`](./docs/GITHUB-APP.md). Point its webhook at
+   `https://<webhook-host>/webhook`, then download its private key.
+3. **Install:**
 
-The installer clones this repo to `~/.ephemeral`, checks Docker + Compose v2, writes your GitHub App settings to `.env` (prompts read from the terminal, secrets never echoed), and puts the `ephemeral` CLI on your `PATH`. Re-running it is safe — it updates an existing install in place.
+   ```bash
+   git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh
+   ```
 
-For scripted environments use `--ci`, which configures only from environment variables (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`) and skips all prompts.
+   The installer checks Docker and Compose v2. It asks for the App ID, key
+   path and webhook secret, then for the preview domain, the ingress mode
+   (plus the tunnel token or ACME email) and the webhook host. It writes
+   them to `.env` without echoing secrets and puts the `ephemeral` CLI on
+   your `PATH`. Re-running it is safe. For scripted setups, `--ci` reads
+   the same values from environment variables (`GITHUB_APP_ID`,
+   `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`,
+   `TRAEFIK_DOMAIN`, `EPHEMERAL_INGRESS`, `CLOUDFLARE_TUNNEL_TOKEN`,
+   `ACME_EMAIL`, `EPHEMERAL_TUNNEL_HOST`).
+4. **Start:** run `ephemeral start`. It refuses to start while the webhook
+   secret, the tunnel token or the ACME email that the chosen mode needs is
+   missing. Then install the App on a repo and open a PR.
 
-After starting the stack, expose your webhook endpoint through a tunnel so GitHub can reach it:
+With a public ingress, protect previews with Cloudflare Access or
+`EPHEMERAL_PREVIEW_BASIC_AUTH` ([`docs/INGRESS.md`](./docs/INGRESS.md#preview-access-control)).
 
-```bash
-ngrok http 80
-# or
-cloudflared tunnel --url http://localhost:80
-```
+### Trust policy
 
-Point your GitHub App's webhook URL at `https://<your-tunnel-hostname>/webhook`.
+Only PRs that pass the server-side policy in `.env` are built. Everything
+else is acknowledged and ignored, with a log line:
 
-Then set `EPHEMERAL_TUNNEL_HOST` to that hostname (hostname only, no backticks)
-in `.env` and recreate the stack (`docker compose up -d` or `ephemeral stop
-&& ephemeral start`). The backend router matches both `TRAEFIK_DOMAIN` and the
-tunnel hostname, so webhook deliveries that arrive with the tunnel's `Host`
-header route to the backend instead of 404ing. Leave it unset when running
-without a tunnel.
+- `EPHEMERAL_ALLOWED_OWNERS` / `EPHEMERAL_ALLOWED_REPOS` limit which
+  installations' repos are built. Both are empty by default, which allows
+  any installation.
+- Fork PRs follow `EPHEMERAL_FORK_PRS=label` by default: a fork PR builds
+  only after someone with write access adds `ephemeral:preview`, and
+  removing the label destroys the preview. The other values are `deny`
+  and `allow`.
+- Drafts are skipped (`EPHEMERAL_SKIP_DRAFTS=true`). Converting a PR to
+  draft removes its preview, and marking it ready for review builds it.
+
+Details are in [`docs/GITHUB-APP.md`](./docs/GITHUB-APP.md#trust-policy-and-fork-prs).
 
 ## CLI
 
 | Command | Description |
 | --- | --- |
-| `ephemeral start` | Start the stack (Traefik, backend, Postgres) and wait until `/health` returns 200 |
+| `ephemeral start [--build]` | Start the stack (Traefik, backend, Postgres, plus cloudflared in tunnel mode) and wait until `/health` returns 200. `--build` rebuilds the backend image. |
 | `ephemeral stop` | Stop the stack; data volumes are preserved |
 | `ephemeral status` | Container states, backend health, and active preview-environment count |
-| `ephemeral logs [service]` | Follow compose logs (`traefik`, `ephemeral`, or `db`) |
+| `ephemeral logs [service]` | Follow compose logs (`traefik`, `ephemeral`, `db`, or `cloudflared`) |
+
+The CLI also loads a `docker-compose.override.yml` next to
+`docker-compose.yml` when one exists, for example for ACME DNS-01
+([`docs/INGRESS.md`](./docs/INGRESS.md)).
 
 ## How it works
 
 ```
 PR opened/synced ──▶ GitHub App webhook ──▶ Ephemeral backend
-                                                │
+                                                │ trust policy
                         builds branch image ◀───┘
                                 │
                      container + Traefik route (unique URL)
@@ -71,8 +96,7 @@ Preview containers are labeled `ephemeral.preview=true`, which is what `ephemera
 | `backend/` | FastAPI service: webhook handling, Docker orchestration, GitHub API client |
 | `installer/` | One-line install script and the `ephemeral` CLI |
 | `frontend/` | Static landing page (plain HTML/CSS/JS, no build step) |
-| `traefik/` | Traefik v3 static configuration |
-| `docker-compose.yml` | Ephemeral's own stack: `traefik` + `ephemeral` + `db` |
+| `docker-compose.yml` | Ephemeral's own stack: `traefik` (static config as CLI args) + `ephemeral` + `db`, plus `cloudflared` under the `cloudflare` profile |
 | `testapp/` | Sample Compose app (Next.js + Prisma + Postgres) used for E2E validation |
 | `docs/` | Validation guides: master checklist ([`VALIDATION.md`](./docs/VALIDATION.md)) and per-phase E2E notes |
 
@@ -105,6 +129,9 @@ cd backend && python -m pytest --cov=app
 
 ## Documentation
 
+- [`docs/GITHUB-APP.md`](./docs/GITHUB-APP.md) — create and install the GitHub App, permissions, fork labels
+- [`docs/INGRESS.md`](./docs/INGRESS.md) — Cloudflare Tunnel, ACME and local ingress; preview access control
+- [`docs/OPERATOR-RUNBOOK.md`](./docs/OPERATOR-RUNBOOK.md) — live validation runbook
 - [`docs/VALIDATION.md`](./docs/VALIDATION.md) — master V1 acceptance checklist with exact commands and expected output
 - [`docs/testing-phase4.md`](./docs/testing-phase4.md) — manual E2E walkthrough for Compose-stack apps
 - [`CHANGELOG.md`](./CHANGELOG.md) — what shipped in each phase
@@ -113,8 +140,10 @@ cd backend && python -m pytest --cov=app
 
 ## Features
 
-- Verified GitHub App webhook ingestion (`pull_request` opened / synchronize /
-  closed)
+- Verified GitHub App webhook ingestion (`pull_request` opened / reopened /
+  synchronize / ready_for_review / converted_to_draft / labeled / unlabeled /
+  closed), gated by an owner/repo/fork/draft trust policy
+- Three ingress modes: Cloudflare Tunnel, Let's Encrypt (ACME) or local
 - Per-PR Docker previews routed by Traefik (`pr-{n}-{repo}.<domain>`)
 - Preview URL posted as a PR comment; commit status kept up to date
 - Concurrency-safe: per-(repo, PR) asyncio locks guard the lifecycle

@@ -3,6 +3,10 @@
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from pathlib import Path
+
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
@@ -39,17 +43,39 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+BASELINE_REVISION = "0001_baseline"
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+
+def _migrate(sync_conn: Connection) -> None:
+    """Upgrade to head; legacy (pre-Alembic) installs are guarded then stamped."""
+    import app.models  # noqa: F401  (register all tables on Base.metadata)
+
+    cfg = AlembicConfig(str(_BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    cfg.attributes["connection"] = sync_conn
+    tables = set(sa_inspect(sync_conn).get_table_names())
+    if "preview_environments" in tables and "alembic_version" not in tables:
+        _ensure_late_columns(sync_conn)
+        _ensure_unique_preview_key(sync_conn)
+        Base.metadata.create_all(sync_conn)  # jobs/deliveries on old installs
+        alembic_command.stamp(cfg, BASELINE_REVISION)
+        logger.info("Stamped legacy database at %s", BASELINE_REVISION)
+    else:
+        alembic_command.upgrade(cfg, "head")
+
+
 async def init_db(
     target_engine: AsyncEngine | None = None,
     *,
     connect_retries: int = 1,
     retry_delay: float = 2.0,
 ) -> None:
-    """Create all tables on startup and apply minimal upgrade guards.
+    """Bring the schema to the Alembic head on startup.
 
-    ``Base.metadata.create_all`` never ALTERs existing tables, so columns
-    added in later releases are backfilled here for databases created by
-    older versions (upgrades would otherwise crash on first write).
+    Fresh databases are built by the migrations. Legacy installs (tables
+    but no ``alembic_version``) get the old column/index guards and are
+    then stamped at the baseline.
 
     A cold-start race with the database container (connection refused)
     is retried ``connect_retries`` times before giving up, so a slow
@@ -60,9 +86,7 @@ async def init_db(
     for attempt in range(1, attempts + 1):
         try:
             async with target.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-                await conn.run_sync(_ensure_late_columns)
-                await conn.run_sync(_ensure_unique_preview_key)
+                await conn.run_sync(_migrate)
             return
         except OperationalError as exc:
             if attempt >= attempts:
@@ -83,6 +107,12 @@ async def init_db(
 _LATE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("image_tag", "ALTER TABLE preview_environments ADD COLUMN image_tag VARCHAR(128)"),
     ("stack", "ALTER TABLE preview_environments ADD COLUMN stack BOOLEAN NOT NULL DEFAULT FALSE"),
+    ("served_sha", "ALTER TABLE preview_environments ADD COLUMN served_sha VARCHAR(40)"),
+    ("failure_reason", "ALTER TABLE preview_environments ADD COLUMN failure_reason TEXT"),
+    ("log_tail", "ALTER TABLE preview_environments ADD COLUMN log_tail TEXT"),
+    ("comment_id", "ALTER TABLE preview_environments ADD COLUMN comment_id BIGINT"),
+    ("deployment_id", "ALTER TABLE preview_environments ADD COLUMN deployment_id BIGINT"),
+    ("last_push_at", "ALTER TABLE preview_environments ADD COLUMN last_push_at TIMESTAMP WITH TIME ZONE"),
 )
 
 

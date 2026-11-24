@@ -7,6 +7,7 @@ the violation list must contain. Negative cases prove ordinary app stacks
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -442,7 +443,7 @@ def test_in_checkout_paths_pass_with_base_dir(tmp_path: Path) -> None:
     assert compose_privilege_violations(document, base_dir=tmp_path) == []
 
 
-# --- end to end through compose_up ------------------------------------------
+# --- end to end through the pipeline's prepare step --------------------------
 
 
 @pytest.fixture
@@ -454,7 +455,7 @@ def settings() -> Settings:
     )
 
 
-def test_compose_up_rejects_with_generic_message(
+def test_raw_pass_rejects_before_compose_runs(
     settings: Settings, tmp_path: Path
 ) -> None:
     compose_file = tmp_path / "compose.yaml"
@@ -465,10 +466,8 @@ def test_compose_up_rejects_with_generic_message(
     service = DockerService(settings=settings)
     with patch("app.services.docker.subprocess.run") as m:
         with pytest.raises(DockerServiceError) as exc_info:
-            service.compose_up(
-                "proj", tmp_path, compose_file, repo_full_name="a/b"
-            )
-    m.assert_not_called()
+            service._prepare_compose_sync(tmp_path, "proj", "a/b")
+    m.assert_not_called()  # compose never resolved the hostile file
     message = str(exc_info.value)
     assert "./x:/x" in message  # raw entry kept
     assert "host port publishing" in message
@@ -484,12 +483,22 @@ def test_trusted_repo_skips_hardened_filter(
         "include: [other.yml]\nservices:\n  web:\n    image: alpine\n"
         "    ports: ['80:80']\n"
     )
+    model = {
+        "name": "proj",
+        "services": {
+            "web": {"image": "alpine", "ports": [{"published": "80"}],
+                    "labels": {"ephemeral.web": "true"}}
+        },
+    }
     service = DockerService(settings=settings)
     with patch(
         "app.services.docker.subprocess.run",
-        return_value=MagicMock(returncode=0, stdout=b"c1\n", stderr=b""),
+        return_value=MagicMock(
+            returncode=0, stdout=json.dumps(model).encode(), stderr=b""
+        ),
     ) as m:
-        service.compose_up(
-            "proj", tmp_path, compose_file, repo_full_name="owner/trusted"
+        compose, got = service._prepare_compose_sync(
+            tmp_path, "proj", "owner/trusted"
         )
-    assert m.call_count == 2
+    assert m.call_count == 1  # only `config`; neither policy pass rejected
+    assert compose == compose_file and got == model

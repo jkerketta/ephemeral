@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
-# The backend orchestrates previews by shelling out to `git` (GitPython
-# needs the binary) and `docker` / `docker compose` against the mounted
+# The backend orchestrates previews by shelling out to `git` and
+# `docker` / `docker compose` / `docker buildx` against the mounted
 # daemon socket. TARGETARCH is provided by BuildKit so both amd64 and
 # arm64 hosts get matching binaries. Both download hosts use uname-style
 # directory names (x86_64, aarch64), not Go-style TARGETARCH names
@@ -9,6 +9,10 @@ FROM python:3.12-slim
 ARG TARGETARCH
 ARG DOCKER_CLI_VERSION=27.5.1
 ARG DOCKER_COMPOSE_VERSION=2.34.0
+# BuildKit builder for `docker compose build` (RUN --mount, # syntax=...).
+# Assets are Go-arch named (buildx-v<ver>.linux-<amd64|arm64>) and
+# verified against the release's checksums.txt.
+ARG DOCKER_BUILDX_VERSION=0.19.3
 # Pinned sha256 digests for integrity verification (download.docker.com
 # publishes no checksum files for the static archives, so these are
 # computed and hardcoded). Tradeoff: Docker has historically re-uploaded
@@ -54,6 +58,26 @@ RUN ARCH_DIR=$(case "${TARGETARCH}" in \
     && git --version \
     && docker --version \
     && docker compose version
+
+# docker-buildx CLI plugin (R15): fail closed unless exactly one
+# checksums.txt line names this arch's asset and its sha256 matches.
+RUN BUILDX_ARCH=$(case "${TARGETARCH}" in \
+      amd64|arm64) echo "${TARGETARCH}" ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac) \
+    && BUILDX_ASSET="buildx-v${DOCKER_BUILDX_VERSION}.linux-${BUILDX_ARCH}" \
+    && BUILDX_URL="https://github.com/docker/buildx/releases/download/v${DOCKER_BUILDX_VERSION}" \
+    && mkdir -p /usr/local/lib/docker/cli-plugins /tmp/buildx-install \
+    && cd /tmp/buildx-install \
+    && curl -fsSL -o "${BUILDX_ASSET}" "${BUILDX_URL}/${BUILDX_ASSET}" \
+    && curl -fsSL -o checksums.txt "${BUILDX_URL}/checksums.txt" \
+    && grep -E "^[0-9a-f]{64} [ *]${BUILDX_ASSET}\$" checksums.txt > buildx.sha256 \
+    && test "$(wc -l < buildx.sha256)" -eq 1 \
+    && sha256sum -c buildx.sha256 \
+    && mv "${BUILDX_ASSET}" /usr/local/lib/docker/cli-plugins/docker-buildx \
+    && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx \
+    && cd / && rm -rf /tmp/buildx-install \
+    && docker buildx version
 
 WORKDIR /app
 

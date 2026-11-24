@@ -6,20 +6,21 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
+import yaml
+from pipeline_helpers import web_model, wire_pipeline
 
 from app.config import Settings
 from app.services.docker import (
     DNS_LABEL_MAX,
     preview_host_label,
     preview_hostname,
-    traefik_labels,
+    render_override,
 )
 from app.services.github import (
     GitHubService,
-    _container_name,
     _legacy_stack_project,
     _stack_project,
     preview_scope,
@@ -92,10 +93,9 @@ class TestPreviewScope:
         assert preview_scope("Acme/Thing") == preview_scope("Acme/Thing")
         assert _stack_project("Acme/Thing", 5) == _stack_project("Acme/Thing", 5)
 
-    def test_single_image_container_name_includes_owner(self) -> None:
-        # R13: the old name used only the repo, so owners collided.
-        assert _container_name("alice/app", 1) != _container_name("bob/app", 1)
-        assert _container_name("alice/app", 1) == _stack_project("alice/app", 1)
+    def test_project_name_includes_owner(self) -> None:
+        # R13: the old single-image name used only the repo.
+        assert _stack_project("alice/app", 1) != _stack_project("bob/app", 1)
 
     def test_legacy_project_name_is_the_pre_change_scheme(self) -> None:
         assert _legacy_stack_project("owner/repo", 42) == (
@@ -118,50 +118,45 @@ class TestHostLabel:
 
 
 class TestOwnershipLabels:
-    def test_managed_and_repo_labels(self) -> None:
-        labels = traefik_labels(
-            7, "ephemeral.local", 3000, preview_scope("Owner/Repo"),
+    def test_managed_and_repo_labels(self, settings: Settings) -> None:
+        scope = preview_scope("Owner/Repo")
+        text = render_override(
+            web_model(),
+            settings=settings,
             repo_full_name="Owner/Repo",
+            pr_number=7,
+            sha="a" * 40,
+            preview_id="id-1",
+            router=f"preview-{scope}-7",
+            hostname=preview_hostname(7, "ephemeral.local", scope),
         )
+        labels = yaml.safe_load(text.replace("!reset ", ""))["services"]["web"]["labels"]
         assert labels["ephemeral.managed"] == "true"
         assert labels["ephemeral.repo"] == "owner/repo"
         assert labels["ephemeral.pr"] == "7"
         assert labels["ephemeral.preview"] == "true"
-        scope = preview_scope("owner/repo")
         assert labels[f"traefik.http.routers.preview-{scope}-7.rule"] == (
             f"Host(`pr-7-{scope}.ephemeral.local`)"
         )
 
-    def test_repo_label_optional_for_existing_callers(self) -> None:
-        labels = traefik_labels(7, "ephemeral.local", 3000, "s")
-        assert labels["ephemeral.managed"] == "true"
-        assert "ephemeral.repo" not in labels
-
 
 class TestCreatePreviewUsesNewNames:
     @pytest.mark.asyncio
-    async def test_single_image_name_and_labels(
+    async def test_project_router_and_url(
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = GitHubService(settings)
         docker = MagicMock()
         docker._db = None
-        docker.clone_repo = AsyncMock(return_value=tmp_path)
-        docker.get_compose_file = MagicMock(return_value=None)
-        docker.build_image = AsyncMock(return_value="ephemeral-preview:sha")
-        docker._ensure_network = AsyncMock()
-        docker.start_container = AsyncMock(return_value="cid-123456789012")
+        wire_pipeline(service, docker, tmp_path)
 
-        with (
-            patch.object(service, "post_pr_comment", new_callable=AsyncMock),
-            patch.object(service, "create_commit_status", new_callable=AsyncMock),
-        ):
-            result = await service.create_preview(
-                "MyOrg", "WebApp", 9, "main", "sha", docker_service=docker
-            )
+        result = await service.create_preview(
+            "MyOrg", "WebApp", 9, "main", "a" * 40, docker_service=docker
+        )
 
         scope = preview_scope("MyOrg/WebApp")
-        image, name, labels = docker.start_container.call_args.args
-        assert name == f"ephemeral-pr-9-{scope}"
-        assert labels["ephemeral.repo"] == "myorg/webapp"
-        assert result["preview_url"] == f"https://pr-9-{scope}.ephemeral.local"
+        project = docker.compose_build.call_args.args[0]
+        assert project == f"ephemeral-pr-9-{scope}"
+        assert COMPOSE_PROJECT_RE.fullmatch(project)
+        docker.wait_ready.assert_awaited_once_with(f"pr-9-{scope}.ephemeral.local")
+        assert result["preview_url"] == f"http://pr-9-{scope}.ephemeral.local"

@@ -3,11 +3,12 @@
 The documented deployment must actually be able to drive previews: the
 backend container needs the Docker CLI + Compose v2 plugin installed in
 its image, the daemon socket mounted, and ``git`` available for branch
-clones (GitPython shells out to the git binary).
+PR fetches.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -33,8 +34,8 @@ class TestBackendImageTools:
     def test_installs_docker_cli_static_binary(
         self, dockerfile: str
     ) -> None:
-        """The docker CLI must exist in the image (compose_up shells out
-        to `docker`). Either the static release binary or a distro
+        """The docker CLI must exist in the image (the compose pipeline
+        shells out to `docker`). Either the static release binary or a distro
         package satisfies this."""
         assert ("download.docker.com" in dockerfile) or (
             "docker-cli" in dockerfile or "docker.io" in dockerfile
@@ -81,6 +82,42 @@ class TestBackendImageDigestPinning:
         assert 'sha256sum -c "docker-compose-linux-${ARCH_DIR}.sha256"' in (
             dockerfile
         )
+
+
+class TestBuildxPlugin:
+    """R15: `docker compose build` needs the buildx plugin for BuildKit
+    features (RUN --mount, # syntax=); installed digest-verified."""
+
+    def test_buildx_version_is_pinned(self, dockerfile: str) -> None:
+        line = next(
+            l for l in dockerfile.splitlines()
+            if l.startswith("ARG DOCKER_BUILDX_VERSION=")
+        )
+        version = line.split("=", 1)[1].strip()
+        assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+
+    def test_buildx_installed_as_cli_plugin(self, dockerfile: str) -> None:
+        assert "/usr/local/lib/docker/cli-plugins/docker-buildx" in dockerfile
+        assert "docker buildx version" in dockerfile
+
+    def test_buildx_uses_go_arch_asset_names(self, dockerfile: str) -> None:
+        assert 'buildx-v${DOCKER_BUILDX_VERSION}.linux-${BUILDX_ARCH}' in dockerfile
+        assert "amd64|arm64)" in dockerfile
+
+    def test_buildx_verified_against_release_checksums(
+        self, dockerfile: str
+    ) -> None:
+        assert '"${BUILDX_URL}/checksums.txt"' in dockerfile
+        assert "sha256sum -c buildx.sha256" in dockerfile
+        # Fail closed: exactly one anchored checksum line must match.
+        assert 'test "$(wc -l < buildx.sha256)" -eq 1' in dockerfile
+        assert '[ *]${BUILDX_ASSET}\\$"' in dockerfile
+
+    def test_buildx_install_fails_closed_on_unknown_arch(
+        self, dockerfile: str
+    ) -> None:
+        block = dockerfile[dockerfile.index("RUN BUILDX_ARCH"):]
+        assert "exit 1" in block.split("esac", 1)[0]
 
 
 class TestStackWiring:

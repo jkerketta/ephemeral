@@ -13,14 +13,17 @@ import logging
 import re
 import tempfile
 import time
-from functools import partial
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 import jwt
 
+from app import metrics
 from app.config import Settings, get_settings
+from app.services import ingress
+from app.services.notify import NotifyContext, PreviewNotifier, StickyNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,7 @@ _HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # timestamps: it is immune to response-shape surprises and folds a
 # safety margin into one constant.
 INSTALLATION_TOKEN_TTL_SECONDS = 55 * 60
+
 
 _preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
 _preview_locks_guard = asyncio.Lock()
@@ -76,6 +80,8 @@ class GitHubService:
         self._jwt_token: str | None = None
         self._jwt_expires_at: float = 0.0
         self._installation_tokens: dict[int, _CachedToken] = {}
+        # PR feedback goes ONLY through the notifier (plan §1.11).
+        self.notifier: PreviewNotifier = StickyNotifier(self)
 
     def _load_private_key(self) -> str:
         """Load the RSA private key from disk."""
@@ -388,26 +394,18 @@ class GitHubService:
         token = await self.get_installation_token(installation_id)
         return token, installation_id
 
-    # --- Preview lifecycle (Phase 3) ---
+    # --- Preview lifecycle (plan §1.5) ---
 
-    async def _notify_best_effort(
-        self, what: str, full_repo: str, pr_number: int, call: Any
-    ) -> None:
-        """Await a GitHub notification call; log and swallow any failure.
+    async def _notify(self, what: str, call: Any) -> None:
+        """Await a notifier call; log and swallow any failure.
 
-        Provisioning is never rolled back because GitHub was unreachable,
-        rate-limited or returned 403: the preview stays up and recorded.
+        Notifiers are best-effort by contract; this guard keeps a buggy
+        one from ever unwinding provisioning or state (R5).
         """
         try:
             await call
         except Exception:  # noqa: BLE001 - notifications are best-effort
-            logger.warning(
-                "GitHub %s failed for repo=%s pr=%d; preview state is kept",
-                what,
-                full_repo,
-                pr_number,
-                exc_info=True,
-            )
+            logger.warning("Notifier %s failed; preview state is kept", what, exc_info=True)
 
     async def _cleanup_stack_best_effort(
         self, docker_service: Any, project: str, pr_number: int
@@ -432,6 +430,44 @@ class GitHubService:
                 exc_info=True,
             )
 
+    async def _installation_token(self, owner: str, repo: str) -> str:
+        """Installation token for the PR fetch, as a pipeline failure."""
+        from app.services.docker import DockerServiceError
+
+        try:
+            token, _ = await self._get_token_for_repo(owner, repo)
+        except (GitHubServiceError, httpx.HTTPError, KeyError) as exc:
+            raise DockerServiceError(
+                f"could not obtain a GitHub installation token for "
+                f"{owner}/{repo}: {exc}"
+            ) from exc
+        return token
+
+    async def _admission_refusal(
+        self, docker_service: Any, record: Any, was_running: bool
+    ) -> str | None:
+        """Why this build must not start (disk guard, preview cap), or None.
+
+        Checked after the row is recorded as ``building`` and before the
+        fetch. A PR that already had a running preview (a rebuild) never
+        counts against the cap; the disk guard applies to every build.
+        """
+        from app.services.docker import disk_guard_reason
+
+        reason = disk_guard_reason(self._settings)
+        if reason:
+            return reason
+        cap = self._settings.max_previews
+        if docker_service._db is None or record is None or was_running or cap <= 0:
+            return None
+        active = await docker_service.count_active_previews(exclude_id=record.id)
+        if active >= cap:
+            return (
+                f"preview limit reached ({active} active); close another PR "
+                "or raise EPHEMERAL_MAX_PREVIEWS"
+            )
+        return None
+
     async def create_preview(
         self,
         owner: str,
@@ -442,267 +478,254 @@ class GitHubService:
         *,
         docker_service: Any | None = None,
     ) -> dict[str, str | None]:
-        """Create a preview environment for a PR.
+        """Create or update (upsert) the preview for a PR head.
 
-        Clones the PR branch once, detects a docker-compose.yml, and either
-        brings up a Compose stack (attaching Traefik to its web service) or
-        builds/starts a single image.
+        Handles both ``opened`` and ``synchronize``: the compose project is
+        rebuilt and ``up`` replaces changed containers in place, so a
+        failed rebuild keeps the last good preview serving (R9).
 
-        State: the (repo, pr) row is written (``building``) and committed
-        at the start of the attempt, flipped to ``running`` and committed
-        right after provisioning — before any GitHub call — or to
-        ``failed`` on a Docker error. GitHub notifications are best-effort
-        and can never lose the record or unwind provisioning.
+        Pipeline (plan §1.5): row ``building`` + commit → notifier
+        ``building`` → authenticated ``refs/pull/<n>/head`` fetch with SHA
+        verification (superseded → skipped silently) → compose resolve +
+        two-pass policy → generated override → ``build`` → ``up --wait``
+        → HTTP probe → row ``running`` + commit → notifier ``ready``. On
+        failure: row ``failed`` with reason + sanitized log tail, commit,
+        notifier ``failed``.
         """
         from app.services.docker import (
+            AdmissionRefusedError,
             DockerService,
             DockerServiceError,
-            get_docker_executor,
+            SupersededError,
             preview_hostname,
-            traefik_labels,
+            render_override,
+            sanitize_log_tail,
+            scrub_secrets,
         )
 
         if docker_service is None:
             docker_service = DockerService(db_session=None)
 
         full_repo = f"{owner}/{repo}"
-        repo_url = f"https://github.com/{full_repo}.git"
         scope = preview_scope(full_repo)
+        project = _stack_project(full_repo, pr_number)
+        hostname = preview_hostname(pr_number, self._settings.traefik_domain, scope)
+        router = f"preview-{scope}-{pr_number}".lower()
+        url = ingress.preview_url(hostname, self._settings)
         db = docker_service._db
 
         lock = await _get_preview_lock(full_repo, pr_number)
         async with lock:
-            # Idempotency: check if preview already exists
+            record = None
+            previous: tuple[str, str, str] | None = None
+            was_running = False
             if db is not None:
-                existing = await docker_service.get_preview_by_pr(pr_number, full_repo)
-                if existing and existing.status == "running":
+                record = await docker_service.get_preview_by_pr(pr_number, full_repo)
+                if (
+                    record is not None
+                    and record.status == "running"
+                    and record.served_sha == commit_sha
+                ):
                     logger.info(
-                        "Preview already running for pr=%d repo=%s, skipping duplicate",
+                        "Preview for pr=%d repo=%s already serves %s; skipping",
                         pr_number,
                         full_repo,
-                    )
-                    preview_url = existing.url or (
-                        "https://"
-                        + preview_hostname(
-                            pr_number, self._settings.traefik_domain, scope
-                        )
+                        commit_sha[:12],
                     )
                     return {
                         "status": "created",
-                        "preview_url": preview_url,
-                        "container_id": existing.container_id,
+                        "preview_url": record.url or url,
+                        "container_id": record.container_id,
                     }
-
                 # Record the attempt durably before any slow work, so a
                 # crash/restart mid-build leaves a row teardown can find.
-                await docker_service.upsert_preview_record(
-                    pr_number,
-                    full_repo,
-                    branch=branch,
-                    commit_sha=commit_sha,
-                    status="building",
-                )
-                await db.commit()
-
-            loop = asyncio.get_running_loop()
-
-            is_stack = False
-            project: str | None = None
-            compose_file: Path | None = None
-            container_id: str | None = None
-            persisted = False
-
-            try:
-                with tempfile.TemporaryDirectory(prefix="ephemeral-") as tmpdir:
-                    clone_dir = await docker_service.clone_repo(
-                        repo_url, branch, commit_sha, Path(tmpdir) / "repo"
-                    )
-                    compose_file = await loop.run_in_executor(
-                        get_docker_executor(), docker_service.get_compose_file, clone_dir
-                    )
-                    is_stack = compose_file is not None
-
-                    if is_stack:
-                        project = _stack_project(full_repo, pr_number)
-
-                        # The recreated web container joins the shared
-                        # Traefik network, so make sure it exists.
-                        await docker_service._ensure_network()
-
-                        container_ids: list[str] = await loop.run_in_executor(
-                            get_docker_executor(),
-                            partial(
-                                docker_service.compose_up,
-                                project,
-                                clone_dir,
-                                compose_file,
-                                repo_full_name=full_repo,
-                            ),
-                        )
-                        logger.info(
-                            "Compose stack up for pr=%d (%d containers)",
-                            pr_number,
-                            len(container_ids),
-                        )
-                        preview_url = await loop.run_in_executor(
-                            get_docker_executor(),
-                            partial(
-                                docker_service.attach_traefik,
-                                container_ids,
-                                pr_number,
-                                scope,
-                                repo_full_name=full_repo,
-                            ),
-                        )
-                        image_tag = None
-                    else:
-                        image_tag = await docker_service.build_image(
-                            repo_url, branch, commit_sha, repo_path=clone_dir
-                        )
-
-                        await docker_service._ensure_network()
-
-                        container_name = _container_name(full_repo, pr_number)
-                        labels = traefik_labels(
-                            pr_number,
-                            self._settings.traefik_domain,
-                            self._settings.default_port,
-                            scope,
-                            repo_full_name=full_repo,
-                        )
-
-                        container_id = await docker_service.start_container(
-                            image_tag, container_name, labels, pr_number=pr_number
-                        )
-
-                        preview_url = (
-                            "https://"
-                            + preview_hostname(
-                                pr_number, self._settings.traefik_domain, scope
-                            )
-                        )
-
-                # Persist + COMMIT before notifying GitHub: a failing
-                # status/comment call must never lose the record (R5).
-                if db is not None:
-                    await docker_service.upsert_preview_record(
-                        pr_number,
-                        full_repo,
+                if record is None:
+                    record = await docker_service.create_preview_record(
+                        pr_number=pr_number,
+                        repo=full_repo,
                         branch=branch,
                         commit_sha=commit_sha,
-                        status="running",
-                        container_id=container_id,
-                        image_tag=image_tag,
-                        preview_url=preview_url,
-                        stack=is_stack,
+                        stack=True,
+                        status="building",
                     )
+                else:
+                    previous = (record.status, record.branch, record.commit_sha)
+                    was_running = record.status == "running"
+                    record.branch = branch
+                    record.commit_sha = commit_sha
+                    record.status = "building"
+                # TTL input: the last accepted push (reconciler, C2).
+                record.last_push_at = datetime.now(timezone.utc)
+                await db.commit()
+
+            ctx = NotifyContext(owner, repo, pr_number, commit_sha, record)
+            await self._notify("building", self.notifier.building(ctx))
+
+            started = time.monotonic()
+            was_serving = bool(record is not None and record.served_sha)
+            legacy_container = (
+                record.container_id
+                if record is not None and record.container_id and not record.stack
+                else None
+            )
+            token: str | None = None
+            stage = "admission"
+            try:
+                refusal = await self._admission_refusal(
+                    docker_service, record, was_running
+                )
+                if refusal:
+                    raise AdmissionRefusedError(refusal)
+                stage = "fetch"
+                token = await self._installation_token(owner, repo)
+                with tempfile.TemporaryDirectory(prefix="ephemeral-") as tmpdir:
+                    checkout = Path(tmpdir) / "repo"
+                    # Generated files live OUTSIDE the checkout, so PR
+                    # content can neither pre-place nor reference them.
+                    work = Path(tmpdir) / "generated"
+                    work.mkdir(mode=0o700)
+                    env_file = work / "compose.env"
+                    env_file.write_text("")
+
+                    await docker_service.fetch_pr_head(
+                        owner, repo, pr_number, commit_sha, checkout, token=token
+                    )
+                    stage = "policy"
+                    compose_file, model = await docker_service.prepare_compose(
+                        checkout, project, full_repo, env_file
+                    )
+                    override = work / "override.yml"
+                    override.write_text(
+                        render_override(
+                            model,
+                            settings=self._settings,
+                            repo_full_name=full_repo,
+                            pr_number=pr_number,
+                            sha=commit_sha,
+                            preview_id=str(record.id) if record is not None else "",
+                            router=router,
+                            hostname=hostname,
+                        )
+                    )
+                    files = [compose_file, override]
+
+                    stage = "build"
+                    await docker_service.compose_build(project, files, checkout, env_file)
+
+                    await docker_service._ensure_network()
+                    if legacy_container:
+                        # Pre-V2 single-image preview shares the router
+                        # name; retire it before the stack takes over.
+                        try:
+                            await docker_service.stop_container(legacy_container)
+                        except Exception:  # noqa: BLE001 - best-effort
+                            logger.warning(
+                                "Could not remove legacy container %s",
+                                legacy_container[:12],
+                                exc_info=True,
+                            )
+                    stage = "up"
+                    try:
+                        await docker_service.compose_up_wait(
+                            project, files, checkout, env_file
+                        )
+                    except DockerServiceError as exc:
+                        raise DockerServiceError(
+                            f"preview did not become ready: {exc}", output=exc.output
+                        ) from exc
+                await docker_service.wait_ready(hostname)
+
+            except SupersededError as exc:
+                logger.info(
+                    "Skipping preview for pr=%d repo=%s: %s", pr_number, full_repo, exc
+                )
+                if db is not None and record is not None and previous is not None:
+                    record.status, record.branch, record.commit_sha = previous
                     await db.commit()
-                persisted = True
+                metrics.BUILDS.labels(result="superseded").inc()
+                return {"status": "superseded", "message": "PR head moved; skipped"}
 
             except DockerServiceError as exc:
-                logger.error("Failed to create preview for pr=%d: %s", pr_number, exc)
-
-                # A partially-up stack must not leak.
-                if is_stack and project is not None:
+                reason = scrub_secrets(str(exc), token)[:4000]
+                log_tail = sanitize_log_tail(exc.output, token) or None
+                logger.error(
+                    "Failed to create preview for pr=%d repo=%s: %s",
+                    pr_number,
+                    full_repo,
+                    reason,
+                )
+                if stage in ("build", "up") and not was_serving:
+                    # Nothing was serving before: don't leak a half stack.
                     await self._cleanup_stack_best_effort(
                         docker_service, project, pr_number
                     )
-
-                if db is not None:
-                    await docker_service.upsert_preview_record(
-                        pr_number,
-                        full_repo,
-                        branch=branch,
-                        commit_sha=commit_sha,
-                        status="failed",
-                        stack=is_stack,
-                    )
+                if stage == "up" and record is not None:
+                    # `up` already replaced the previously served
+                    # containers, so there is no last good preview left.
+                    record.served_sha = None
+                last_good_sha = record.served_sha if record is not None else None
+                last_good_url = record.url if last_good_sha else None
+                if db is not None and record is not None:
+                    record.status = "failed"
+                    record.failure_reason = reason
+                    record.log_tail = log_tail
                     await db.commit()
-
-                await self._notify_best_effort(
-                    "commit status",
-                    full_repo,
-                    pr_number,
-                    self.create_commit_status(
-                        owner, repo, commit_sha, "failure", "Preview creation failed"
+                await self._notify(
+                    "failed",
+                    self.notifier.failed(
+                        ctx,
+                        reason,
+                        log_tail,
+                        last_good_url=last_good_url,
+                        last_good_sha=last_good_sha,
                     ),
                 )
-                await self._notify_best_effort(
-                    "PR comment",
-                    full_repo,
-                    pr_number,
-                    self.post_pr_comment(
-                        owner, repo, pr_number,
-                        "⚠️ **Preview environment creation failed.**\n\n"
-                        "Please check the server logs for details.",
-                    ),
-                )
-
+                if db is not None:
+                    await db.commit()
+                if isinstance(exc, AdmissionRefusedError):
+                    metrics.BUILDS.labels(result="refused").inc()
+                    return {"status": "refused", "message": reason}
+                metrics.BUILDS.labels(result="failed").inc()
+                metrics.BUILD_SECONDS.observe(time.monotonic() - started)
                 return {"status": "failed", "message": "Preview creation failed"}
 
             except Exception:
-                # Non-Docker failure (e.g. the DB persist raised): nothing
-                # durable points at what was provisioned, so it must not
-                # orphan. Tear it down best-effort, then let the original
-                # error propagate.
                 logger.exception(
                     "Unexpected error creating preview for pr=%d", pr_number
                 )
-
-                if is_stack and project is not None:
+                if stage in ("build", "up") and not was_serving:
                     await self._cleanup_stack_best_effort(
                         docker_service, project, pr_number
                     )
-                elif container_id is not None and not persisted:
-                    try:
-                        await docker_service.stop_container(container_id)
-                    except Exception:  # noqa: BLE001 - best-effort cleanup
-                        logger.warning(
-                            "Best-effort removal of container %s failed "
-                            "(pr=%d); container may be orphaned",
-                            container_id[:12],
-                            pr_number,
-                            exc_info=True,
-                        )
-
+                metrics.BUILDS.labels(result="failed").inc()
+                metrics.BUILD_SECONDS.observe(time.monotonic() - started)
                 raise
 
-            await self._notify_best_effort(
-                "commit status",
-                full_repo,
+            duration = time.monotonic() - started
+            metrics.BUILDS.labels(result="ready").inc()
+            metrics.BUILD_SECONDS.observe(duration)
+            # Persist + COMMIT before notifying GitHub (R5).
+            if db is not None and record is not None:
+                record.status = "running"
+                record.served_sha = commit_sha
+                record.url = url
+                record.stack = True
+                record.container_id = None
+                record.image_tag = None
+                record.failure_reason = None
+                record.log_tail = None
+                await db.commit()
+            logger.info(
+                "Preview ready for pr=%d repo=%s at %s (%.1fs)",
                 pr_number,
-                self.create_commit_status(
-                    owner,
-                    repo,
-                    commit_sha,
-                    "success",
-                    f"Preview ready at {preview_url}",
-                    target_url=preview_url or None,
-                ),
-            )
-            await self._notify_best_effort(
-                "PR comment",
                 full_repo,
-                pr_number,
-                self.post_pr_comment(
-                    owner,
-                    repo,
-                    pr_number,
-                    f"🚀 **Preview environment ready!**\n\n"
-                    f"🔗 {preview_url}\n\n"
-                    + (
-                        f"Stack: `{len(container_ids)} containers`"
-                        if is_stack
-                        else f"Container: `{(container_id or '')[:12]}`"
-                    ),
-                ),
+                url,
+                duration,
             )
-
-            return {
-                "status": "created",
-                "preview_url": preview_url,
-                "container_id": container_id,
-            }
+            await self._notify("ready", self.notifier.ready(ctx, url, duration))
+            if db is not None:
+                await db.commit()
+            return {"status": "created", "preview_url": url, "container_id": None}
 
     async def teardown_preview(
         self,
@@ -711,28 +734,27 @@ class GitHubService:
         pr_number: int,
         *,
         docker_service: Any | None = None,
+        reason: str = "closed",
     ) -> dict[str, str]:
         """Tear down a preview environment.
 
-        Stops and removes the Docker container (or Compose stack), then
-        removes the DB record. When there is no row — or the row has no
-        container (crash mid-build, failed attempt) — the ownership
-        labels and both the current and legacy Compose project names are
-        swept best-effort, so nothing is left orphaned.
+        ``reason`` labels ``ephemeral_teardowns_total`` (closed, ttl,
+        orphan, admin, installation).
+
+        ``compose down -v --rmi local --remove-orphans`` for the current
+        and legacy project names, a label sweep for leftovers (only
+        containers proving ownership via ``ephemeral.managed``/``repo``/
+        ``pr`` labels), legacy single-image rows via ``stop_container``,
+        then ``notifier.removed`` and the DB row is deleted.
         """
-        from app.services.docker import (
-            DockerService,
-            DockerServiceError,
-            get_docker_executor,
-        )
+        from app.services.docker import DockerService, DockerServiceError
 
         if docker_service is None:
             docker_service = DockerService(db_session=None)
 
         full_repo = f"{owner}/{repo}"
 
-        # Serialize against create_preview for the same (repo, pr) so a
-        # synchronize event cannot teardown while a create is mid-flight.
+        # Serialize against create_preview for the same (repo, pr).
         lock = await _get_preview_lock(full_repo, pr_number)
         async with lock:
             try:
@@ -743,40 +765,55 @@ class GitHubService:
                 else:
                     record = None
 
-                is_stack = record is not None and bool(
-                    getattr(record, "stack", False)
+                legacy_single = (
+                    record is not None
+                    and bool(record.container_id)
+                    and not bool(getattr(record, "stack", False))
                 )
-                incomplete = record is None or not record.container_id
-
-                if is_stack or incomplete:
+                if not legacy_single:
                     failures = await self._compose_down_all(
                         docker_service, full_repo, pr_number
                     )
-                    if is_stack and failures:
+                    if record is not None and failures:
                         # Keep the row so a later event can retry.
                         raise DockerServiceError(
                             f"compose down failed for {failures} project(s)"
                         )
-
-                if record is not None and record.container_id and not is_stack:
+                else:
                     await docker_service.stop_container(record.container_id)
-                elif incomplete:
-                    try:
-                        await docker_service.remove_labeled_previews(
-                            full_repo, pr_number
+
+                removed = 0
+                try:
+                    removed = await docker_service.remove_labeled_previews(
+                        full_repo, pr_number
+                    )
+                except Exception:  # noqa: BLE001 - best-effort fallback
+                    logger.warning(
+                        "Label-based preview cleanup failed for repo=%s pr=%d",
+                        full_repo,
+                        pr_number,
+                        exc_info=True,
+                    )
+
+                if record is not None or removed:
+                    ctx = NotifyContext(
+                        owner,
+                        repo,
+                        pr_number,
+                        (
+                            getattr(record, "served_sha", None)
+                            or getattr(record, "commit_sha", "")
                         )
-                    except Exception:  # noqa: BLE001 - best-effort fallback
-                        logger.warning(
-                            "Label-based preview cleanup failed for "
-                            "repo=%s pr=%d",
-                            full_repo,
-                            pr_number,
-                            exc_info=True,
-                        )
+                        if record is not None
+                        else "",
+                        record,
+                    )
+                    await self._notify("removed", self.notifier.removed(ctx))
 
                 if docker_service._db is not None:
                     await docker_service.delete_preview_record(pr_number, full_repo)
 
+                metrics.TEARDOWNS.labels(reason=reason).inc()
                 return {"status": "torn_down", "message": "Preview environment removed"}
 
             except DockerServiceError as exc:
@@ -867,11 +904,6 @@ def _stack_project(full_repo: str, pr_number: int) -> str:
     routers) — must include the repo to avoid cross-repo collisions.
     The ``ephemeral-pr-`` prefix is contractual (image sweep, scripts).
     """
-    return f"ephemeral-pr-{pr_number}-{preview_scope(full_repo)}"
-
-
-def _container_name(full_repo: str, pr_number: int) -> str:
-    """Single-image container name: owner-aware, so no cross-owner clash."""
     return f"ephemeral-pr-{pr_number}-{preview_scope(full_repo)}"
 
 

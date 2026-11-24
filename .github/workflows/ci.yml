@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Tests (95% coverage gate)
+        working-directory: backend
+        run: python -m pytest --cov=app --cov-report=term-missing --cov-fail-under=95 -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: shellcheck
+        run: shellcheck installer/*.sh scripts/*.sh
+      - name: bash -n
+        run: for f in installer/*.sh scripts/*.sh; do bash -n "$f"; done
+      - name: py_compile host scripts
+        run: python -m py_compile installer/ephemeral-cli.py scripts/mock-github.py
+      - name: docker compose config
+        env:
+          GITHUB_WEBHOOK_SECRET: ci-placeholder
+        run: |
+          docker compose config -q
+          docker compose --profile cloudflare config -q
+          docker compose -f testapp/docker-compose.yml config -q
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build ./backend
+
+  e2e:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Local e2e harness (mock GitHub + real Docker)
+        env:
+          E2E_MIN_FREE_GB: "5"
+        run: scripts/e2e-local.sh

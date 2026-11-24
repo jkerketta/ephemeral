@@ -1,0 +1,213 @@
+"""Trust policy for pull_request events (plan §1.4, §1.6; fixes S6, S7).
+
+``evaluate`` is a pure function from a parsed webhook event plus settings
+to a :class:`Decision`. The one input it cannot know offline — whether
+the person who added the fork label may authorize a build — is flagged
+via ``Decision.check_maintainer`` and resolved by the caller with
+:func:`is_maintainer`.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from app.config import Settings
+from app.schemas import WebhookEvent
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.github import GitHubService
+
+logger = logging.getLogger(__name__)
+
+BUILD_ACTIONS = frozenset({"opened", "reopened", "synchronize", "ready_for_review"})
+FORK_POLICIES = frozenset({"deny", "label", "allow"})
+# Repository roles allowed to authorize a fork build via the label.
+MAINTAINER_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+INSECURE_EXPOSURE_WARNING = (
+    "previews are publicly reachable; set EPHEMERAL_PREVIEW_BASIC_AUTH or "
+    "protect *.domain with Cloudflare Access"
+)
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What to do with a pull_request event.
+
+    ``check_maintainer``: only build when the event sender has write (or
+    higher) access to the base repo — set for fork-label authorizations.
+    """
+
+    build: bool = False
+    destroy: bool = False
+    reason: str = ""
+    check_maintainer: bool = False
+
+
+def _ignore(reason: str) -> Decision:
+    return Decision(reason=reason)
+
+
+def repo_allowed(full_name: str, settings: Settings) -> bool:
+    """Apply the owner/repo allowlists (repos win over owners)."""
+    name = full_name.strip().lower()
+    repos = settings.allowed_repos_set
+    if repos:
+        return name in repos
+    owners = settings.allowed_owners_set
+    if owners:
+        return name.split("/", 1)[0] in owners
+    return True
+
+
+def fork_policy(settings: Settings) -> str:
+    """The effective fork policy; unknown values fail closed to ``deny``."""
+    mode = (settings.fork_prs or "").strip().lower()
+    if mode in FORK_POLICIES:
+        return mode
+    logger.warning(
+        "EPHEMERAL_FORK_PRS=%r is not one of %s; treating fork PRs as 'deny'",
+        settings.fork_prs,
+        sorted(FORK_POLICIES),
+    )
+    return "deny"
+
+
+def _same_label(a: str | None, b: str) -> bool:
+    return a is not None and a.strip().casefold() == b.strip().casefold()
+
+
+def evaluate(event: WebhookEvent, settings: Settings) -> Decision:
+    """Decide whether a pull_request event builds, destroys or is ignored."""
+    action = event.action or ""
+    repo = event.repository_full_name or ""
+    if not repo or not event.pr_number:
+        return _ignore("missing repository or PR number")
+
+    if not repo_allowed(repo, settings):
+        logger.info(
+            "Ignoring PR event for repo=%s: not in EPHEMERAL_ALLOWED_REPOS/"
+            "EPHEMERAL_ALLOWED_OWNERS",
+            repo,
+        )
+        return _ignore(f"repository {repo} is not allowlisted")
+
+    if action == "closed":
+        return Decision(destroy=True, reason="pull request closed")
+
+    if action == "converted_to_draft":
+        if settings.skip_drafts:
+            return Decision(destroy=True, reason="converted to draft")
+        return _ignore("converted to draft (drafts are previewed)")
+
+    fork_label = settings.fork_label
+    is_label_event = action in ("labeled", "unlabeled")
+    if is_label_event and not _same_label(event.label, fork_label):
+        return _ignore(f"label {event.label!r} is not the fork label")
+    if action not in BUILD_ACTIONS and not is_label_event:
+        return _ignore(f"unhandled PR action: {action}")
+
+    mode = fork_policy(settings) if event.is_fork else "same-repo"
+
+    if action == "unlabeled":
+        if event.is_fork and mode != "allow":
+            return Decision(destroy=True, reason="fork label removed")
+        return _ignore("fork label removed from a PR that does not need it")
+
+    if event.draft and settings.skip_drafts:
+        return _ignore("draft PR (EPHEMERAL_SKIP_DRAFTS=true)")
+
+    if action == "labeled":
+        if event.is_fork and mode == "label":
+            return Decision(
+                build=True,
+                reason="fork label added",
+                check_maintainer=True,
+            )
+        return _ignore("fork label added to a PR that does not need it")
+
+    # opened / reopened / synchronize / ready_for_review
+    if mode == "deny":
+        return _ignore("fork PRs are denied (EPHEMERAL_FORK_PRS)")
+    if mode == "label" and not any(
+        _same_label(label, fork_label) for label in event.labels
+    ):
+        return _ignore(
+            f"fork PR without the {fork_label!r} label (EPHEMERAL_FORK_PRS=label)"
+        )
+    return Decision(build=True, reason=f"{action} ({mode})")
+
+
+async def is_maintainer(
+    github: "GitHubService", owner: str, repo: str, login: str | None
+) -> bool:
+    """True when ``login`` has admin/maintain/write access to the repo.
+
+    Any API failure (including 404 for non-collaborators and bots) is a
+    "no": a fork build is authorized only on positive evidence.
+    """
+    if not login:
+        return False
+    from app.services.github import GitHubAPIError
+
+    async def send(token: str) -> dict[str, Any]:
+        url = (
+            f"{github._settings.github_api_base_url}"
+            f"/repos/{owner}/{repo}/collaborators/{login}/permission"
+        )
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+        if response.status_code != 200:
+            raise GitHubAPIError(
+                f"permission lookup failed: {response.status_code}",
+                status_code=response.status_code,
+            )
+        return response.json()
+
+    try:
+        data = await github._call_with_fresh_token_on_401(owner, repo, send)
+    except Exception:  # noqa: BLE001 - fail closed on any error
+        logger.warning(
+            "Could not verify %s's permission on %s/%s; not authorizing "
+            "the fork build",
+            login,
+            owner,
+            repo,
+            exc_info=True,
+        )
+        return False
+    if not isinstance(data, dict):
+        return False
+    roles = {
+        str(data.get("permission") or "").lower(),
+        str(data.get("role_name") or "").lower(),
+    }
+    return bool(roles & MAINTAINER_PERMISSIONS)
+
+
+def warn_insecure_exposure(settings: Settings) -> bool:
+    """Log a WARNING when previews are public and unauthenticated.
+
+    Returns True when the warning was emitted. Callers log it once.
+    """
+    from app.services.ingress import ingress_mode
+
+    try:
+        mode = ingress_mode(settings)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return False
+    if mode == "local" or settings.preview_basic_auth.strip():
+        return False
+    logger.warning("EPHEMERAL_INGRESS=%s: %s", mode, INSECURE_EXPOSURE_WARNING)
+    return True

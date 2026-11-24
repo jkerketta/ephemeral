@@ -7,15 +7,11 @@ sweeps stale ``ephemeral``-prefixed preview images older than 7 days.
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import hmac
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.config import Settings
 from app.services.docker import (
     DockerService,
     DockerServiceError,
@@ -47,9 +43,7 @@ class TestDedicatedExecutor:
             "app.services.docker.get_docker_executor",
             return_value=RecordingExecutor(),
         ):
-            await service.clone_repo(
-                "https://github.com/o/r.git", "main", "abc", "/tmp/x"
-            )
+            await service.fetch_pr_head("o", "r", 1, "abc", "/tmp/x")
 
         assert len(submitted) == 1
 
@@ -93,44 +87,24 @@ class TestStartupHousekeeping:
             assert client.get("/health").status_code == 200
 
 
-class TestShutdownDrainsBackgroundWork:
-    @pytest.mark.asyncio
-    async def test_shutdown_waits_for_in_flight_builds(self) -> None:
-        """Engine disposal must not happen under live background builds."""
-        import asyncio as aio
-
-        from app.routers import webhook
-        from app.services.github import GitHubService
-
-        handler_finished = aio.Event()
-
-        async def slow_handler(event: object) -> dict[str, str]:
-            await aio.sleep(0.05)
-            handler_finished.set()
-            return {"status": "created", "message": "ok"}
-
-        from fastapi import FastAPI
+class TestShutdownDrainsWorker:
+    def test_lifespan_stops_worker_before_disposing_engine(self) -> None:
+        """Engine disposal must not happen under live jobs: the lifespan
+        drains the worker (which requeues anything it must cancel) first."""
         from fastapi.testclient import TestClient
 
         from app import main as app_main
 
-        app = FastAPI()
-        app.include_router(webhook.router)
+        order: list[str] = []
 
-        settings = Settings(
-            github_app_id="1",
-            github_webhook_secret="test-secret-for-hmac",
-        )
-        service = GitHubService(settings)
-        payload = (
-            b'{"action": "opened", "pull_request": {"number": 1, '
-            b'"head": {"ref": "main", "sha": "abc"}}, '
-            b'"repository": {"full_name": "o/r"}}'
-        )
-        sig = hmac.new(
-            b"test-secret-for-hmac", payload, hashlib.sha256
-        ).hexdigest()
+        async def stop_worker(timeout: float) -> None:
+            order.append(f"worker.stop:{timeout:.0f}")
 
+        async def dispose() -> None:
+            order.append("engine.dispose")
+
+        engine = MagicMock()
+        engine.dispose = AsyncMock(side_effect=dispose)
         with (
             patch.object(app_main, "init_db", new_callable=AsyncMock),
             patch.object(
@@ -138,32 +112,16 @@ class TestShutdownDrainsBackgroundWork:
                 "sweep_stale_images",
                 AsyncMock(return_value=[]),
             ),
-            patch(
-                "app.routers.webhook.get_github_service",
-                return_value=service,
-            ),
-            patch(
-                "app.routers.webhook.handle_pull_request",
-                side_effect=slow_handler,
-            ),
-            TestClient(app_main.app) as client,
+            patch.object(app_main.worker, "stop", side_effect=stop_worker),
+            patch.object(app_main, "engine", engine),
+            TestClient(app_main.app),
         ):
-            response = client.post(
-                "/webhook",
-                content=payload,
-                headers={
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": f"sha256={sig}",
-                    "Content-Type": "application/json",
-                },
-            )
-            assert response.status_code == 202
-            assert not handler_finished.is_set()
+            pass
 
-        # Exiting the lifespan (SIGTERM analog) must have drained the
-        # tracked background task instead of destroying it mid-flight.
-        assert handler_finished.is_set()
-        assert all(t.done() for t in webhook._background_tasks)
+        assert order == [
+            f"worker.stop:{app_main.SHUTDOWN_DRAIN_TIMEOUT_SECONDS:.0f}",
+            "engine.dispose",
+        ]
 
 
 class TestStaleImageSweep:

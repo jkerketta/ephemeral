@@ -45,6 +45,11 @@ def _set_test_env(
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-hmac")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", _session_pem_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///test.db")
+    # Worker/reconciler loops stay off unless a test opts in.
+    monkeypatch.setenv("EPHEMERAL_RUN_BACKGROUND_LOOPS", "false")
+    # Disk guard off by default: the test host's free space must never
+    # refuse pipeline tests (test_caps_and_disk_guard.py opts back in).
+    monkeypatch.setenv("EPHEMERAL_MIN_FREE_GB", "0")
     readiness.reset_validation()
     get_settings.cache_clear()
     yield
@@ -89,3 +94,18 @@ def _app_logs_reach_caplog() -> Generator[None, None, None]:
     app_logger.propagate = True
     yield
     app_logger.propagate = previous
+
+
+@pytest.fixture(autouse=True)
+def _default_notifier_is_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests must never reach api.github.com.
+
+    GitHubService defaults to StickyNotifier, whose HTTP calls bypass the
+    service-level mocks most tests use. Swap the default for the
+    LegacyNotifier (which routes through the mockable GitHubService API
+    methods); tests/test_sticky_notifier.py builds StickyNotifier directly.
+    """
+    from app.services import github as github_module
+    from app.services.notify import LegacyNotifier
+
+    monkeypatch.setattr(github_module, "StickyNotifier", LegacyNotifier)

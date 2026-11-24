@@ -1,28 +1,36 @@
 """GitHub webhook receiver endpoint.
 
 GitHub marks a delivery as failed unless the server responds within 10
-seconds, so heavy pull_request processing (clone + build + start, often
-minutes) is handed off to a tracked background task and acknowledged
-with 202 immediately after signature verification.
+seconds, so the webhook never builds: after signature verification it
+records the delivery ID (durable replay protection, ``deliveries``),
+evaluates the trust policy and inserts ``upsert``/``destroy`` rows into
+the durable job queue (``app.services.jobs``) in one transaction, then
+acknowledges. ``app.services.worker`` runs the jobs.
+
+Everything runs inline before the response: enqueue is a couple of
+INSERT/UPDATEs, and the only network call (the fork-label maintainer
+lookup) is a single GitHub API request. No background tasks are spawned,
+so a crash after the 2xx can never lose accepted work.
 """
 
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import logging
-import time
-from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.database import async_session
+from app.models import Delivery
 from app.readiness import is_configured
 from app.schemas import WebhookEvent, WebhookResponse
+from app.services import jobs, worker
 from app.services.docker import DockerService
 from app.services.github import GitHubService, WebhookVerificationError
 from app.services.policy import evaluate, is_maintainer, warn_insecure_exposure
@@ -44,21 +52,6 @@ def check_exposure_once() -> None:
         return
     _exposure_checked = True
     warn_insecure_exposure(get_settings())
-
-# Background tasks for in-flight PR event processing. Holding strong
-# references keeps them from being garbage-collected mid-build.
-_background_tasks: set[asyncio.Task[None]] = set()
-
-# Replay protection: recently seen X-GitHub-Delivery IDs per repo.
-# Bounded FIFO cache — oldest *registered* entry is evicted past the
-# cap; duplicates never re-insert, so recency never needs refreshing.
-# IDs are registered when accepted (before processing completes): a
-# crash mid-build means an operator redelivery of that ID gets 409 —
-# the standard replay-cache trade-off.
-_DELIVERY_CAP = 1000
-_DELIVERY_TTL_SECONDS = 24 * 3600
-_seen_deliveries: "OrderedDict[tuple[str | None, str], float]" = OrderedDict()
-_delivery_guard = asyncio.Lock()
 
 # Unauthenticated memory-DoS guard: reject bodies over 1 MB before they
 # are buffered (GitHub payloads are far smaller).
@@ -90,95 +83,36 @@ async def _read_body_capped(request: Request) -> bytes | None:
     return b"".join(chunks)
 
 
-def reset_delivery_cache() -> None:
-    """Clear replay-protection state (used by tests)."""
-    _seen_deliveries.clear()
+# Installation teardowns discover label-only previews (containers without a
+# DB row) through the docker executor, which long builds can occupy; the
+# lookup is bounded so the webhook still answers within GitHub's 10 s.
+# Anything missed here is an orphan the reconciler destroys.
+LABEL_DISCOVERY_TIMEOUT_SECONDS = 5.0
 
 
-async def register_delivery(repo: str | None, delivery_id: str) -> bool:
-    """Record a delivery ID; return False when it was already seen.
+async def record_delivery(
+    db: AsyncSession, delivery_id: str, repository: str | None
+) -> bool:
+    """Insert ``delivery_id`` into ``deliveries``; False when already seen.
 
-    Entries older than ``_DELIVERY_TTL_SECONDS`` are pruned and the map
-    is capped at ``_DELIVERY_CAP`` entries (LRU eviction). A missing
-    header is always accepted by the caller — GitHub always sends it.
+    The row is flushed inside the caller's transaction, so it is
+    committed together with the jobs the delivery enqueues: a delivery
+    whose processing fails (rollback) may be redelivered. Rows expire
+    after 24 h (``jobs.prune_deliveries``, run by the reconciler).
     """
-    if not delivery_id:
-        return True
-
-    now = time.time()
-    key = (repo, delivery_id)
-    async with _delivery_guard:
-        # Prune expired entries first. Entries are inserted in arrival
-        # order, so the scan stops at the first fresh entry; a rare
-        # interleaving can leave one expired entry behind its neighbours,
-        # which only *tightens* retention (safe direction).
-        for cached_key, seen_at in list(_seen_deliveries.items()):
-            if now - seen_at > _DELIVERY_TTL_SECONDS:
-                del _seen_deliveries[cached_key]
-            else:
-                break  # OrderedDict is insertion-ordered by first sight
-
-        if key in _seen_deliveries:
-            logger.warning(
-                "Duplicate webhook delivery '%s' for repo=%s rejected "
-                "(possible replay)",
-                delivery_id,
-                repo,
-            )
-            return False
-
-        _seen_deliveries[key] = now
-        while len(_seen_deliveries) > _DELIVERY_CAP:
-            _seen_deliveries.popitem(last=False)
+    db.add(Delivery(delivery_id=delivery_id, repository=repository))
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        logger.warning(
+            "Duplicate webhook delivery '%s' for repo=%s rejected "
+            "(possible replay)",
+            delivery_id,
+            repository,
+        )
+        return False
     return True
-
-
-def _on_background_done(
-    task: asyncio.Task[None],
-    *,
-    repository_full_name: str | None,
-    pr_number: int | None,
-) -> None:
-    """Discard a finished background task and log any failure."""
-    _background_tasks.discard(task)
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.error(
-            "Background webhook processing failed for repo=%s pr=%s",
-            repository_full_name,
-            pr_number,
-            exc_info=exc,
-        )
-
-
-def _spawn_tracked(
-    coro: Any, *, repository_full_name: str | None, pr_number: int | None
-) -> None:
-    """Run ``coro`` in a tracked background task (drained on shutdown)."""
-    task = asyncio.create_task(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(
-        functools.partial(
-            _on_background_done,
-            repository_full_name=repository_full_name,
-            pr_number=pr_number,
-        )
-    )
-
-
-def _spawn_pr_processing(event: WebhookEvent) -> None:
-    """Process a PR event in a tracked background task.
-
-    The per-(repo, pr) lock and idempotency checks live inside the
-    pipeline itself, so serialization semantics are preserved here.
-    """
-    _spawn_tracked(
-        handle_pull_request(event),
-        repository_full_name=event.repository_full_name,
-        pr_number=event.pr_number,
-    )
 
 
 def get_github_service() -> GitHubService:
@@ -281,15 +215,18 @@ def _repo_names(entries: Any) -> list[str] | None:
     ]
 
 
-async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
-    """Handle pull_request webhook events.
+async def handle_pull_request(
+    event: WebhookEvent,
+    db: AsyncSession | None = None,
+    delivery_id: str | None = None,
+) -> dict[str, str]:
+    """Evaluate the trust policy for a PR event and enqueue its job.
 
-    Capacity note: each accepted delivery holds one DB session for the
-    duration of its build (the session is created here and handed to
-    DockerService). Builds serialize through the 2-worker docker
-    executor, but sessions are held while waiting, so very large
-    simultaneous bursts of *distinct* PRs can approach the SQLAlchemy
-    pool limit — a documented capacity bound, not a leak.
+    A build decision enqueues ``upsert`` (head branch + SHA), a destroy
+    decision ``destroy``; coalescing happens in :func:`jobs.enqueue`.
+    With ``db`` the caller owns the transaction (the webhook commits it
+    together with the delivery row); without one a session is opened and
+    committed here.
     """
     logger.info(
         "PR event: action=%s repo=%s pr=%s",
@@ -312,10 +249,9 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
         return {"status": "ignored", "message": decision.reason}
 
     owner, repo = event.repository_full_name.split("/", 1)
-    service = get_github_service()
 
     if decision.check_maintainer and not await is_maintainer(
-        service, owner, repo, event.sender_login
+        get_github_service(), owner, repo, event.sender_login
     ):
         logger.info(
             "Fork label on repo=%s pr=%s added by %s, who lacks write "
@@ -329,107 +265,109 @@ async def handle_pull_request(event: WebhookEvent) -> dict[str, str]:
             "message": "Fork label added by a non-maintainer",
         }
 
-    async with async_session() as db:
-        docker_service = DockerService(db_session=db)
+    kind = "destroy" if decision.destroy else "upsert"
+    fields: dict[str, Any] = {
+        "repository": event.repository_full_name,
+        "pr_number": event.pr_number,
+        "kind": kind,
+        "branch": event.branch if kind == "upsert" else None,
+        "sha": event.commit_sha if kind == "upsert" else None,
+        "delivery_id": delivery_id,
+    }
+    if db is not None:
+        await jobs.enqueue(db, **fields)
+    else:
+        async with async_session() as own:
+            await jobs.enqueue(own, **fields)
+            await own.commit()
+        worker.notify()
+    logger.info(
+        "Queued %s job for repo=%s pr=%s (%s)",
+        kind,
+        event.repository_full_name,
+        event.pr_number,
+        decision.reason,
+    )
+    return {"status": "queued", "message": f"{kind} job queued"}
 
-        if decision.destroy:
-            result = await service.teardown_preview(
-                owner, repo, event.pr_number, docker_service=docker_service
-            )
-            await db.commit()
-            return {"status": result["status"], "message": result["message"]}
 
-        # Build: create_preview is an in-place upsert, so synchronize
-        # never tears the old stack down first (no downtime gap).
-        result = await service.create_preview(
-            owner,
-            repo,
-            event.pr_number,
-            event.branch or "",
-            event.commit_sha or "",
-            docker_service=docker_service,
+async def _labeled_numbers(
+    docker_service: DockerService, full_name: str
+) -> set[int]:
+    """Best-effort, time-bounded label discovery for one repo."""
+    try:
+        return await asyncio.wait_for(
+            docker_service.labeled_pr_numbers(full_name),
+            timeout=LABEL_DISCOVERY_TIMEOUT_SECONDS,
         )
-        await db.commit()
-        return {"status": result["status"], "message": f"Preview {result['status']}"}
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        logger.warning(
+            "Labeled preview discovery failed for repo=%s; the reconciler "
+            "removes any orphans",
+            full_name,
+            exc_info=True,
+        )
+        return set()
 
 
-async def teardown_installation_previews(
-    repositories: list[str] | None, account_login: str | None
+async def enqueue_installation_teardowns(
+    db: AsyncSession,
+    repositories: list[str] | None,
+    account_login: str | None,
+    delivery_id: str | None = None,
 ) -> int:
-    """Tear down every preview of the given repos (or of an account).
+    """Enqueue a ``destroy`` job for every preview of the repos/account.
 
     With a non-empty ``repositories`` list, targets are those repos' DB
     rows plus any labeled preview containers without a row. Without one,
     every DB row whose owner equals ``account_login`` (case-insensitive)
-    is targeted — an account has at most one installation per app. Each
-    teardown is committed on its own and a failure never stops the rest.
-    Returns the number of previews torn down.
+    is targeted — an account has at most one installation per app. The
+    caller commits. Returns the number of jobs enqueued.
     """
-    service = get_github_service()
     wanted = {name.lower() for name in repositories or []}
     owner = (account_login or "").lower()
     # (lowercased repo, pr) -> (repo as stored/sent, pr)
     targets: dict[tuple[str, int], tuple[str, int]] = {}
 
-    async with async_session() as db:
-        docker_service = DockerService(db_session=db)
-        for row in await docker_service.list_preview_records():
-            key = row.repository.lower()
-            if wanted:
-                matches = key in wanted
-            else:
-                matches = bool(owner) and key.split("/", 1)[0] == owner
-            if matches:
-                targets[(key, row.pr_number)] = (row.repository, row.pr_number)
+    docker_service = DockerService(db_session=db)
+    for row in await docker_service.list_preview_records():
+        key = row.repository.lower()
+        if wanted:
+            matches = key in wanted
+        else:
+            matches = bool(owner) and key.split("/", 1)[0] == owner
+        if matches:
+            targets[(key, row.pr_number)] = (row.repository, row.pr_number)
 
-        for full_name in repositories or []:
-            try:
-                numbers = await docker_service.labeled_pr_numbers(full_name)
-            except Exception:  # noqa: BLE001 - discovery is best-effort
-                logger.warning(
-                    "Labeled preview discovery failed for repo=%s",
-                    full_name,
-                    exc_info=True,
-                )
-                continue
-            for number in numbers:
-                targets.setdefault(
-                    (full_name.lower(), number), (full_name, number)
-                )
+    for full_name in repositories or []:
+        for number in await _labeled_numbers(docker_service, full_name):
+            targets.setdefault((full_name.lower(), number), (full_name, number))
 
-        torn_down = 0
-        for full_name, number in sorted(targets.values()):
-            repo_owner, repo_name = full_name.split("/", 1)
-            try:
-                result = await service.teardown_preview(
-                    repo_owner, repo_name, number, docker_service=docker_service
-                )
-                await db.commit()
-            except Exception:  # noqa: BLE001 - keep tearing the rest down
-                logger.exception(
-                    "Teardown failed for repo=%s pr=%d", full_name, number
-                )
-                await db.rollback()
-                continue
-            if result.get("status") == "torn_down":
-                torn_down += 1
+    for full_name, number in sorted(targets.values()):
+        await jobs.enqueue(
+            db,
+            repository=full_name,
+            pr_number=number,
+            kind="destroy",
+            delivery_id=delivery_id,
+        )
 
     logger.info(
-        "Installation teardown removed %d of %d preview(s) (account=%s)",
-        torn_down,
+        "Installation teardown queued %d destroy job(s) (account=%s)",
         len(targets),
         account_login,
     )
-    return torn_down
+    return len(targets)
 
 
-async def handle_installation(event: WebhookEvent) -> dict[str, str]:
+async def handle_installation(
+    event: WebhookEvent, db: AsyncSession, delivery_id: str | None = None
+) -> dict[str, str]:
     """Handle installation webhook events.
 
     ``deleted``/``suspend`` revoke our access to every repo of the
-    installation, so their previews are torn down — in a tracked
-    background task (teardown is slow), while the event itself is still
-    acknowledged synchronously with 200.
+    installation, so a ``destroy`` job is enqueued for each of its
+    previews; the event itself is acknowledged synchronously with 200.
     """
     logger.info(
         "Installation event: action=%s installation_id=%s",
@@ -444,12 +382,8 @@ async def handle_installation(event: WebhookEvent) -> dict[str, str]:
                 "status": "processed",
                 "message": f"Installation {event.action}; nothing to tear down",
             }
-        _spawn_tracked(
-            teardown_installation_previews(
-                event.repositories, event.account_login
-            ),
-            repository_full_name=f"installation:{event.installation_id}",
-            pr_number=None,
+        await enqueue_installation_teardowns(
+            db, event.repositories, event.account_login, delivery_id
         )
         return {
             "status": "processed",
@@ -462,9 +396,9 @@ async def handle_installation(event: WebhookEvent) -> dict[str, str]:
 
 
 async def handle_installation_repositories(
-    event: WebhookEvent,
+    event: WebhookEvent, db: AsyncSession, delivery_id: str | None = None
 ) -> dict[str, str]:
-    """Tear down previews of repos removed from the installation."""
+    """Enqueue teardowns for previews of repos removed from the installation."""
     logger.info(
         "Installation repositories event: action=%s installation_id=%s",
         event.action,
@@ -479,11 +413,7 @@ async def handle_installation_repositories(
         }
     if not event.repositories:
         return {"status": "processed", "message": "No removed repositories"}
-    _spawn_tracked(
-        teardown_installation_previews(event.repositories, None),
-        repository_full_name=",".join(event.repositories),
-        pr_number=None,
-    )
+    await enqueue_installation_teardowns(db, event.repositories, None, delivery_id)
     return {
         "status": "processed",
         "message": (
@@ -502,8 +432,9 @@ async def receive_webhook(
 ) -> JSONResponse:
     """Accept and validate GitHub webhook payloads.
 
-    Verifies HMAC-SHA256 signature, parses the event, and routes
-    to the appropriate handler.
+    Verifies the HMAC-SHA256 signature, parses the event, then records
+    the delivery and enqueues any resulting jobs in one transaction
+    before responding.
     """
     if not is_configured():
         raise HTTPException(
@@ -537,48 +468,50 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     event = parse_webhook_event(event_type, payload)
+    delivery_id = x_github_delivery or None
 
-    # Replay protection: reject delivery IDs already processed for this
-    # repo. A missing header is accepted (GitHub always sends it).
-    if x_github_delivery:
-        if not await register_delivery(
-            event.repository_full_name, x_github_delivery
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Duplicate delivery rejected",
+    async with async_session() as db:
+        # Replay protection: reject delivery IDs already seen (durable,
+        # 24 h TTL). A missing header is accepted (GitHub always sends it).
+        if delivery_id:
+            if not await record_delivery(db, delivery_id, event.repository_full_name):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Duplicate delivery rejected",
+                )
+        else:
+            logger.warning(
+                "Missing X-GitHub-Delivery header; accepting without "
+                "replay protection"
             )
-    else:
-        logger.warning(
-            "Missing X-GitHub-Delivery header; accepting without "
-            "replay protection"
-        )
 
-    if event_type == "pull_request":
-        _spawn_pr_processing(event)
-        return JSONResponse(
-            status_code=202,
-            content=WebhookResponse(
-                status="accepted",
-                event_type=event_type,
-                message="Event accepted for background processing",
-            ).model_dump(),
-        )
+        handler_result: dict[str, str]
+        if event_type == "pull_request":
+            await handle_pull_request(event, db, delivery_id)
+            handler_result = {
+                "status": "accepted",
+                "message": "Event accepted for background processing",
+            }
+        elif event_type == "installation":
+            handler_result = await handle_installation(event, db, delivery_id)
+        elif event_type == "installation_repositories":
+            handler_result = await handle_installation_repositories(
+                event, db, delivery_id
+            )
+        else:
+            handler_result = {
+                "status": "ignored",
+                "message": f"Unhandled event type: {event_type}",
+            }
+        await db.commit()
 
-    if event_type == "installation":
-        handler_result = await handle_installation(event)
-    elif event_type == "installation_repositories":
-        handler_result = await handle_installation_repositories(event)
-    else:
-        handler_result = {
-            "status": "ignored",
-            "message": f"Unhandled event type: {event_type}",
-        }
-
+    worker.notify()
     return JSONResponse(
+        # PR events keep their 202 contract: the work happens in the worker.
+        status_code=202 if event_type == "pull_request" else 200,
         content=WebhookResponse(
             status=handler_result["status"],
             event_type=event_type,
             message=handler_result["message"],
-        ).model_dump()
+        ).model_dump(),
     )

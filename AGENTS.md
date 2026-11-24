@@ -20,6 +20,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 
 - Phase B pipeline (services/docker.py + github.py): every preview is a compose project plus a backend-generated override file; limits go in `deploy.resources.limits` (Compose refuses to merge `cpus`/`mem_limit` with a user `deploy` block); every compose call gets an empty `--env-file`, so a checkout `.env` never drives interpolation. Traefik static config is the `command:` list in docker-compose.yml (no traefik.yml; Traefik reads one static source). Trust policy lives in `services/policy.py`; a missing/null `head.repo` counts as a fork (fail closed). PR feedback only via `GitHubService.notifier` (StickyNotifier); conftest swaps in LegacyNotifier so unit tests never hit api.github.com.
 
+- Phase C: webhooks only enqueue (`services/jobs.py`); the worker (`services/worker.py`) is the sole caller of create/teardown in production; the reconciler only enqueues. Tests that POST past the signature check need the `queue_db` fixture (tests/queue_helpers.py); installed pytest-asyncio can't run async fixtures. Schema changes need an Alembic revision (`backend/migrations/README.md`) plus a matching model change (drift test). CLI `preview_scope` must stay in sync with `github.preview_scope` (pinned by test_cli_commands.py). `scripts/e2e-local.sh` needs ≥5 GB free and refuses to run beside real previews.
+
 ## Current roadmap
 
 - Gap assessment: `docs/STATUS-2026-11-23.md`; plan/spec: `docs/superpowers/plans/2026-11-23-v2-production-readiness.md` (finding IDs S*/R*/O* are cross-referenced in commits/tests).

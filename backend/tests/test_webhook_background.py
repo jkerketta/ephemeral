@@ -177,6 +177,7 @@ class TestBackgroundSerialization:
             docker._db = MagicMock()
             docker._db.commit = AsyncMock()
             docker.get_preview_by_pr = AsyncMock(return_value=None)
+            docker.count_active_previews = AsyncMock(return_value=0)
             docker.create_preview_record = AsyncMock(
                 side_effect=lambda **kw: SimpleNamespace(
                     id="row", served_sha=None, url=None, container_id=None,

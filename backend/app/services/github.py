@@ -13,12 +13,14 @@ import logging
 import re
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 import jwt
 
+from app import metrics
 from app.config import Settings, get_settings
 from app.services import ingress
 from app.services.notify import NotifyContext, PreviewNotifier, StickyNotifier
@@ -34,6 +36,7 @@ _HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # timestamps: it is immune to response-shape surprises and folds a
 # safety margin into one constant.
 INSTALLATION_TOKEN_TTL_SECONDS = 55 * 60
+
 
 _preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
 _preview_locks_guard = asyncio.Lock()
@@ -440,6 +443,31 @@ class GitHubService:
             ) from exc
         return token
 
+    async def _admission_refusal(
+        self, docker_service: Any, record: Any, was_running: bool
+    ) -> str | None:
+        """Why this build must not start (disk guard, preview cap), or None.
+
+        Checked after the row is recorded as ``building`` and before the
+        fetch. A PR that already had a running preview (a rebuild) never
+        counts against the cap; the disk guard applies to every build.
+        """
+        from app.services.docker import disk_guard_reason
+
+        reason = disk_guard_reason(self._settings)
+        if reason:
+            return reason
+        cap = self._settings.max_previews
+        if docker_service._db is None or record is None or was_running or cap <= 0:
+            return None
+        active = await docker_service.count_active_previews(exclude_id=record.id)
+        if active >= cap:
+            return (
+                f"preview limit reached ({active} active); close another PR "
+                "or raise EPHEMERAL_MAX_PREVIEWS"
+            )
+        return None
+
     async def create_preview(
         self,
         owner: str,
@@ -465,6 +493,7 @@ class GitHubService:
         notifier ``failed``.
         """
         from app.services.docker import (
+            AdmissionRefusedError,
             DockerService,
             DockerServiceError,
             SupersededError,
@@ -489,6 +518,7 @@ class GitHubService:
         async with lock:
             record = None
             previous: tuple[str, str, str] | None = None
+            was_running = False
             if db is not None:
                 record = await docker_service.get_preview_by_pr(pr_number, full_repo)
                 if (
@@ -520,9 +550,12 @@ class GitHubService:
                     )
                 else:
                     previous = (record.status, record.branch, record.commit_sha)
+                    was_running = record.status == "running"
                     record.branch = branch
                     record.commit_sha = commit_sha
                     record.status = "building"
+                # TTL input: the last accepted push (reconciler, C2).
+                record.last_push_at = datetime.now(timezone.utc)
                 await db.commit()
 
             ctx = NotifyContext(owner, repo, pr_number, commit_sha, record)
@@ -536,8 +569,14 @@ class GitHubService:
                 else None
             )
             token: str | None = None
-            stage = "fetch"
+            stage = "admission"
             try:
+                refusal = await self._admission_refusal(
+                    docker_service, record, was_running
+                )
+                if refusal:
+                    raise AdmissionRefusedError(refusal)
+                stage = "fetch"
                 token = await self._installation_token(owner, repo)
                 with tempfile.TemporaryDirectory(prefix="ephemeral-") as tmpdir:
                     checkout = Path(tmpdir) / "repo"
@@ -603,6 +642,7 @@ class GitHubService:
                 if db is not None and record is not None and previous is not None:
                     record.status, record.branch, record.commit_sha = previous
                     await db.commit()
+                metrics.BUILDS.labels(result="superseded").inc()
                 return {"status": "superseded", "message": "PR head moved; skipped"}
 
             except DockerServiceError as exc:
@@ -642,6 +682,11 @@ class GitHubService:
                 )
                 if db is not None:
                     await db.commit()
+                if isinstance(exc, AdmissionRefusedError):
+                    metrics.BUILDS.labels(result="refused").inc()
+                    return {"status": "refused", "message": reason}
+                metrics.BUILDS.labels(result="failed").inc()
+                metrics.BUILD_SECONDS.observe(time.monotonic() - started)
                 return {"status": "failed", "message": "Preview creation failed"}
 
             except Exception:
@@ -652,9 +697,13 @@ class GitHubService:
                     await self._cleanup_stack_best_effort(
                         docker_service, project, pr_number
                     )
+                metrics.BUILDS.labels(result="failed").inc()
+                metrics.BUILD_SECONDS.observe(time.monotonic() - started)
                 raise
 
             duration = time.monotonic() - started
+            metrics.BUILDS.labels(result="ready").inc()
+            metrics.BUILD_SECONDS.observe(duration)
             # Persist + COMMIT before notifying GitHub (R5).
             if db is not None and record is not None:
                 record.status = "running"
@@ -685,8 +734,12 @@ class GitHubService:
         pr_number: int,
         *,
         docker_service: Any | None = None,
+        reason: str = "closed",
     ) -> dict[str, str]:
         """Tear down a preview environment.
+
+        ``reason`` labels ``ephemeral_teardowns_total`` (closed, ttl,
+        orphan, admin, installation).
 
         ``compose down -v --rmi local --remove-orphans`` for the current
         and legacy project names, a label sweep for leftovers (only
@@ -760,6 +813,7 @@ class GitHubService:
                 if docker_service._db is not None:
                     await docker_service.delete_preview_record(pr_number, full_repo)
 
+                metrics.TEARDOWNS.labels(reason=reason).inc()
                 return {"status": "torn_down", "message": "Preview environment removed"}
 
             except DockerServiceError as exc:

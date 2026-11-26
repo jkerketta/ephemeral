@@ -20,8 +20,11 @@ BUILD_SECONDS = Histogram(
     buckets=(10, 30, 60, 120, 300, 600, 900, 1800),
 )
 TEARDOWNS = Counter(
-    "ephemeral_teardowns_total", "Preview teardowns by reason", ["reason"]
-)  # closed | ttl | orphan | admin | installation
+    "ephemeral_teardowns_total",
+    "Preview teardowns by reason (job reason: closed, draft, unlabeled, "
+    "installation, ttl, orphan, admin; unknown when a job carries none)",
+    ["reason"],
+)
 JOBS = Counter(
     "ephemeral_jobs_total", "Jobs processed by kind and outcome", ["kind", "outcome"]
 )

@@ -48,7 +48,14 @@ from app.config import get_settings
 from app.database import async_session
 from app.models import Job
 from app.services.docker import DockerService, scrub_secrets
-from app.services.jobs import DEAD, DONE, PENDING, RUNNING, SUPERSEDED
+from app.services.jobs import (
+    DEAD,
+    DONE,
+    NON_ACTIVITY_REASONS,
+    PENDING,
+    RUNNING,
+    SUPERSEDED,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +82,7 @@ class JobSpec:
     branch: str | None
     sha: str | None
     attempts: int
+    reason: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -204,6 +212,7 @@ async def claim_jobs(limit: int, busy_keys: set[tuple[str, int]]) -> list[JobSpe
                     branch=job.branch,
                     sha=job.sha,
                     attempts=job.attempts or 0,
+                    reason=job.reason,
                 )
             )
             if len(claimed) >= limit:
@@ -273,10 +282,13 @@ async def _perform(spec: JobSpec) -> str | None:
                 spec.branch or "",
                 spec.sha or "",
                 docker_service=docker_service,
+                reset_ttl=spec.reason not in NON_ACTIVITY_REASONS,
             )
         else:
             result = await service.teardown_preview(
-                owner, repo, spec.pr_number, docker_service=docker_service
+                owner, repo, spec.pr_number,
+                docker_service=docker_service,
+                reason=spec.reason or "unknown",
             )
         await session.commit()
     return (result or {}).get("status")

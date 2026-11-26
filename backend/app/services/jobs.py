@@ -21,6 +21,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Delivery, Job
 
 JOB_KINDS = ("upsert", "destroy")
+# Why a job was enqueued. Webhook: PR action names; reconciler: ttl,
+# orphan, missing; admin CLI: admin; installation teardown: installation.
+REASONS = (
+    "opened",
+    "synchronize",
+    "reopened",
+    "ready_for_review",
+    "labeled",
+    "closed",
+    "unlabeled",
+    "draft",
+    "installation",
+    "ttl",
+    "orphan",
+    "missing",
+    "admin",
+)
+# Upserts with these reasons are not PR activity: they must not reset the
+# preview's TTL clock (``PreviewEnvironment.last_push_at``).
+NON_ACTIVITY_REASONS = ("missing", "admin")
 PENDING, RUNNING, DONE, SUPERSEDED, DEAD = (
     "pending",
     "running",
@@ -39,6 +59,7 @@ async def enqueue(
     branch: str | None = None,
     sha: str | None = None,
     delivery_id: str | None = None,
+    reason: str | None = None,
 ) -> Job:
     """Insert a pending job and supersede what it makes obsolete.
 
@@ -46,6 +67,8 @@ async def enqueue(
     """
     if kind not in JOB_KINDS:
         raise ValueError(f"unknown job kind {kind!r}")
+    if reason is not None and reason not in REASONS:
+        raise ValueError(f"unknown job reason {reason!r}")
     superseded_kinds = ("upsert",) if kind == "upsert" else JOB_KINDS
     await session.execute(
         update(Job)
@@ -64,6 +87,7 @@ async def enqueue(
         branch=branch,
         sha=sha,
         delivery_id=delivery_id,
+        reason=reason,
         status=PENDING,
         attempts=0,
     )

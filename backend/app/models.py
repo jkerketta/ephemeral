@@ -41,8 +41,9 @@ class PreviewEnvironment(Base):
     log_tail: Mapped[str | None] = mapped_column(Text, nullable=True)
     comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     deployment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # Last time a push (opened/synchronize/reopened) was accepted; the
-    # reconciler destroys previews idle longer than PREVIEW_TTL_HOURS.
+    # Last real PR activity (webhook-driven opened/synchronize/reopened);
+    # reconciler/admin rebuilds do not touch it. The reconciler destroys
+    # previews idle longer than PREVIEW_TTL_HOURS.
     last_push_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -75,6 +76,9 @@ class Job(Base):
     branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
     delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Why the job exists (jobs.REASONS); labels the teardown metric and
+    # keeps reconciler rebuilds from resetting the TTL clock.
+    reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

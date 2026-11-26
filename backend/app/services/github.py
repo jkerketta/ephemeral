@@ -477,6 +477,7 @@ class GitHubService:
         commit_sha: str,
         *,
         docker_service: Any | None = None,
+        reset_ttl: bool = True,
     ) -> dict[str, str | None]:
         """Create or update (upsert) the preview for a PR head.
 
@@ -554,8 +555,10 @@ class GitHubService:
                     record.branch = branch
                     record.commit_sha = commit_sha
                     record.status = "building"
-                # TTL input: the last accepted push (reconciler, C2).
-                record.last_push_at = datetime.now(timezone.utc)
+                # TTL input: the last real PR activity (reconciler, C2).
+                # Reconciler/admin rebuilds (reset_ttl=False) keep it.
+                if reset_ttl or record.last_push_at is None:
+                    record.last_push_at = datetime.now(timezone.utc)
                 await db.commit()
 
             ctx = NotifyContext(owner, repo, pr_number, commit_sha, record)
@@ -738,7 +741,7 @@ class GitHubService:
     ) -> dict[str, str]:
         """Tear down a preview environment.
 
-        ``reason`` labels ``ephemeral_teardowns_total`` (closed, ttl,
+        ``reason`` labels ``ephemeral_teardowns_total`` (job reason: closed, ttl,
         orphan, admin, installation).
 
         ``compose down -v --rmi local --remove-orphans`` for the current

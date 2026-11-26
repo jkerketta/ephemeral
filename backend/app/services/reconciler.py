@@ -158,7 +158,11 @@ async def run_once(
                 continue
             seen.add(key)
             await jobs.enqueue(
-                session, repository=key[0], pr_number=key[1], kind="destroy"
+                session,
+                repository=key[0],
+                pr_number=key[1],
+                kind="destroy",
+                reason="orphan",
             )
             counts["orphan_destroy"] += 1
             metrics.RECONCILE_ACTIONS.labels("orphan_destroy").inc()
@@ -193,6 +197,7 @@ async def run_once(
                 repository=row.repository,
                 pr_number=row.pr_number,
                 kind="destroy",
+                reason="ttl",
             )
             counts["ttl_destroy"] += 1
             metrics.RECONCILE_ACTIONS.labels("ttl_destroy").inc()
@@ -248,6 +253,7 @@ async def run_once(
                 kind="upsert",
                 branch=row.branch,
                 sha=row.served_sha or row.commit_sha,
+                reason="missing",
             )
             counts["rebuild"] += 1
             metrics.RECONCILE_ACTIONS.labels("rebuild").inc()

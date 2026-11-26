@@ -61,8 +61,7 @@ def _migrate(sync_conn: Connection) -> None:
         Base.metadata.create_all(sync_conn)  # jobs/deliveries on old installs
         alembic_command.stamp(cfg, BASELINE_REVISION)
         logger.info("Stamped legacy database at %s", BASELINE_REVISION)
-    else:
-        alembic_command.upgrade(cfg, "head")
+    alembic_command.upgrade(cfg, "head")
 
 
 async def init_db(

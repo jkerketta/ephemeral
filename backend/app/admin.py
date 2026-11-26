@@ -148,6 +148,7 @@ async def cmd_destroy(session: AsyncSession, args: argparse.Namespace, out: Text
         repository=row.repository if row is not None else repo,
         pr_number=pr,
         kind="destroy",
+        reason="admin",
     )
     await session.commit()
     note = "" if row is not None else " (no preview row; teardown is best-effort)"
@@ -167,6 +168,7 @@ async def cmd_rebuild(session: AsyncSession, args: argparse.Namespace, out: Text
         kind="upsert",
         branch=row.branch,
         sha=row.commit_sha,
+        reason="admin",
     )
     await session.commit()
     print(
@@ -194,6 +196,7 @@ async def cmd_jobs(session: AsyncSession, args: argparse.Namespace, out: TextIO)
                 "status": j.status,
                 "attempts": j.attempts,
                 "sha": j.sha,
+                "reason": j.reason,
                 "branch": j.branch,
                 "last_error": j.last_error,
                 "created_at": _iso(j.created_at),
@@ -210,6 +213,7 @@ async def cmd_jobs(session: AsyncSession, args: argparse.Namespace, out: TextIO)
         [
             str(j.id),
             j.kind,
+            j.reason or "-",
             j.repository,
             str(j.pr_number),
             j.status,
@@ -220,7 +224,7 @@ async def cmd_jobs(session: AsyncSession, args: argparse.Namespace, out: TextIO)
         ]
         for j in rows
     ]
-    headers = ("ID", "KIND", "REPO", "PR", "STATUS", "TRIES", "SHA", "CREATED", "ERROR")
+    headers = ("ID", "KIND", "REASON", "REPO", "PR", "STATUS", "TRIES", "SHA", "CREATED", "ERROR")
     print(_table(headers, table_rows), file=out)
     return 0
 

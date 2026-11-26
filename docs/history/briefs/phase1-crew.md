@@ -5,7 +5,7 @@ Implement the core infrastructure for Ephemeral - a self-hosted PR sandbox orche
 
 ## Plan Reference
 Follow the detailed implementation plan at:
-`docs/superpowers/plans/2026-08-18-phase1-core-infrastructure.md`
+`docs/history/plans/2026-08-18-phase1-core-infrastructure.md`
 
 ## What You're Building
 Ephemeral automatically spins up preview environments for GitHub PRs. Phase 1 establishes the foundation:

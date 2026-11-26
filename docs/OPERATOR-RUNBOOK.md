@@ -2,7 +2,7 @@
 
 Linear, start-to-finish runbook for validating Ephemeral on a real host in one
 sitting (~30 minutes). It refines the live-host sections of
-[`VALIDATION.md`](./VALIDATION.md) (§3 single-image flow, §4 compose flow,
+[`VALIDATION.md`](./history/VALIDATION.md) (§3 single-image flow, §4 compose flow,
 §5 concurrency spot-checks) into an ordered script: every step gives the exact
 command, the exact expected output, and a troubleshooting line for the most
 likely failure.

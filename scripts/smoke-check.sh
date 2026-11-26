@@ -3,7 +3,7 @@
 #
 # Run ON THE HOST, after `ephemeral start`, to verify every stack property
 # that does not require a real GitHub round-trip. Complements
-# docs/OPERATOR-RUNBOOK.md (§1.3) and docs/VALIDATION.md §3–5.
+# docs/OPERATOR-RUNBOOK.md (§1.3) and docs/history/VALIDATION.md §3–5.
 
 set -euo pipefail
 

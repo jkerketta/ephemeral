@@ -141,7 +141,7 @@ Teardown: if `record.stack`, run `docker compose -p ephemeral-pr-{n} down -v` (e
 
 **Files:** new private repo, scaffolded locally under `projects/ephemeral-test-app`
 
-- [ ] **Step 1:** Create repo via gh-axi (private), push scaffold: Next.js 14 App Router + TypeScript + Prisma + PostgreSQL 16; one Todo model; `/` page lists/adds todos; health endpoint `/api/health`.
+- [ ] **Step 1:** Create the repo via the GitHub CLI (private), push scaffold: Next.js 14 App Router + TypeScript + Prisma + PostgreSQL 16; one Todo model; `/` page lists/adds todos; health endpoint `/api/health`.
 - [ ] **Step 2:** `Dockerfile` (multi-stage node:20-slim, standalone output) + `docker-compose.yml` with services `web` (label `ephemeral.web=true`) and `db` (postgres:16-alpine, tmpfs data).
 - [ ] **Step 3:** Local smoke: `docker compose up` serves app at :3000 with working todo CRUD against Postgres.
 - [ ] **Step 4:** Commit + push main.

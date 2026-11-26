@@ -136,7 +136,9 @@ cd backend && python -m pytest --cov=app
 - [`docs/testing-phase4.md`](./docs/testing-phase4.md) — manual E2E walkthrough for Compose-stack apps
 - [`CHANGELOG.md`](./CHANGELOG.md) — what shipped in each phase
 
-> **Note:** This is a private project. See the repo for contribution details.
+## License
+
+Ephemeral is licensed under the [Apache License 2.0](./LICENSE).
 
 ## Features
 

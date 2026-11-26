@@ -4,7 +4,7 @@
 You are implementing Phase 2 of Ephemeral, a self-hosted PR sandbox orchestrator. Phase 1 established the foundation (FastAPI backend, Docker/Traefik setup, database models). Phase 2 adds GitHub App integration: authentication, webhook verification, and PR comment management.
 
 ## Implementation Plan
-Follow the detailed plan at: `docs/superpowers/plans/2026-08-18-phase2-github-integration.md`
+Follow the detailed plan at: `docs/history/plans/2026-08-18-phase2-github-integration.md`
 
 ## Key Deliverables
 1. **GitHub App Authentication** - JWT generation + installation token exchange with caching

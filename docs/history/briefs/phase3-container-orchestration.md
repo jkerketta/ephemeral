@@ -4,7 +4,7 @@
 You are implementing Phase 3 of Ephemeral, a self-hosted PR sandbox orchestrator. Phase 1 established the foundation (FastAPI backend, Docker/Traefik setup, database models). Phase 2 added GitHub App integration (webhook verification, PR comments). Phase 3 is the core feature: building Docker images from PR branches, starting preview containers with Traefik routing, managing lifecycle, and posting preview URLs to PRs.
 
 ## Implementation Plan
-Follow the detailed plan at: `docs/superpowers/plans/2026-08-18-phase3-container-orchestration.md`
+Follow the detailed plan at: `docs/history/plans/2026-08-18-phase3-container-orchestration.md`
 
 The plan has 7 tasks:
 1. Docker Image Builder - clone git repo, build image with correct tag

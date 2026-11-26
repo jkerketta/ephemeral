@@ -1,7 +1,34 @@
 # Changelog
 
-All notable changes to Ephemeral are documented here. Versions follow the
-`APP_VERSION` reported by `GET /health`.
+All notable changes to Ephemeral are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/), and versions follow
+[Semantic Versioning](https://semver.org/). While the major version is 0,
+breaking changes may land in any minor release.
+
+## [0.1.0] - Unreleased
+
+First public release. Placeholder bullets; they are finalised at release time.
+
+- **Isolation.** Each preview gets its own proxy network, so previews cannot
+  reach each other, the backend or the database.
+- **Egress guard.** Preview networks and builds are blocked from the LAN, the
+  host and cloud metadata addresses; fail-closed unless explicitly overridden.
+- **Fork policy.** The `ephemeral:preview` label is re-verified at build time
+  against the labeler's repository permission.
+- **Releases.** Tagged releases and a prebuilt backend image on GHCR; a fresh
+  install no longer builds the backend locally.
+- **Installer preflight.** Checks OS, architecture, Docker and Compose
+  versions, disk space and ports, and prints a fix for each failure.
+- **`ephemeral update`.** Moves to the latest release tag (or `--to vX.Y.Z`).
+- **License.** Apache-2.0.
+- **Security policy.** `SECURITY.md`, `docs/SECURITY-MODEL.md`, and a Code of
+  Conduct.
+
+## Pre-release history
+
+The entries below predate public versioning. The private `v1.0.0` and
+`v1.0.1` tags were used during internal development only and are not part of
+the public version sequence; the first public tag is `v0.1.0`.
 
 ## Unreleased — Phase C: durability and operations (2026-11-24)
 
@@ -68,7 +95,7 @@ All notable changes to Ephemeral are documented here. Versions follow the
 
 ## Unreleased — Phase A hotfixes (2026-11-23)
 
-Finding IDs refer to `docs/STATUS-2026-11-23.md`.
+Finding IDs refer to `docs/history/STATUS-2026-11-23.md`.
 
 - **Secrets no longer leak into PR stacks (S1, critical).** Every compose and
   git subprocess runs with a minimal explicit env (PATH, isolated HOME,
@@ -112,7 +139,7 @@ Finding IDs refer to `docs/STATUS-2026-11-23.md`.
 ## Unreleased — Live-validation fixes (2026-09-16)
 
 Findings from the adversarial review of the first live-host validation run
-(recorded in `docs/VALIDATION.md`).
+(recorded in `docs/history/VALIDATION.md`).
 
 ### Tunnel router merged and documented (HIGH-1)
 - The dual-hostname backend router — the fix that made the live E2E pass —
@@ -142,7 +169,7 @@ Findings from the adversarial review of the first live-host validation run
   with changed digests.
 
 ### Docs match the live record (MED-2)
-- `docs/VALIDATION.md` records the 2026-09-16 live-host run: compose-flow E2E
+- `docs/history/VALIDATION.md` records the 2026-09-16 live-host run: compose-flow E2E
   pass (open→build→route→comment→rebuild→teardown) and the four fixed live
   bugs. `CHANGELOG.md` gains entries for the validation-fix commits; the
   Phase-3 line about PR comments now reflects the shipped duplication
@@ -150,7 +177,7 @@ Findings from the adversarial review of the first live-host validation run
 
 ## Unreleased — Security hardening
 
-Final security round implementing the recorded captain decisions from the
+Final security round implementing the recorded maintainer decisions from the
 adversarial security review and retro-audit of v1.0.0.
 
 ### Fail-closed webhook secret (CRITICAL-1)
@@ -217,7 +244,7 @@ live, disposable preview environment, automatically.
 ### Phase 6 — Documentation and release polish
 - README verified line-by-line against actual CLI and backend behavior;
   repository layout now covers `testapp/` and `docs/`.
-- `docs/VALIDATION.md`: master acceptance checklist for V1 covering both
+- `docs/history/VALIDATION.md`: master acceptance checklist for V1 covering both
   preview flows end-to-end (webhook → build → route → comment → rebuild →
   teardown), with exact commands, expected output, recorded local results,
   and a live-host operator checklist.

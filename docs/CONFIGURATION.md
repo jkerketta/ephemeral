@@ -128,7 +128,8 @@ what the rules do.
 | `EPHEMERAL_GUARD_INTERFACES` | `eph+ docker0` | Host interfaces whose new connections are filtered, in `iptables -i` syntax. `eph+` matches every preview bridge; `docker0` is the default bridge that BuildKit `RUN` steps use. |
 | `EPHEMERAL_GUARD_BLOCK_CIDRS` | `10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32` | Forwarded destinations that are dropped (IPv4, space-separated): private ranges, link-local and cloud metadata, carrier-grade NAT and the Azure WireServer. Replacing the list replaces the defaults. |
 | `EPHEMERAL_GUARD_ALLOW_CIDRS` | (empty) | Forwarded destinations allowed before the drops, such as a LAN package mirror. Applies to forwarded traffic only, never to connections to the host itself. |
-| `EPHEMERAL_GUARD_ALLOW_DNS` | `true` | Allow TCP and UDP port 53 to any destination, so LAN resolvers keep working. |
+| `EPHEMERAL_GUARD_ALLOW_DNS` | `true` | Allow TCP and UDP port 53 (to `EPHEMERAL_GUARD_DNS_SERVERS`, or to any destination when that is empty). `false` allows no DNS at all. |
+| `EPHEMERAL_GUARD_DNS_SERVERS` | (empty) | Space-separated resolver IPs (IPv4 or IPv6, no prefix). When set, the port-53 exception applies only to these addresses. Empty keeps port 53 open to every address, so LAN and host resolvers work without configuration, but PR code can then reach any LAN host listening on port 53 and tunnel data over DNS. Set it to your resolvers (for example the IPs in the host's `/etc/resolv.conf`, or a public resolver) to close that. |
 | `EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS` | (empty) | Host TCP ports previews may connect to. With Docker's default userland proxy, a preview that calls the host's public IP (for example its own public URL in `acme` mode) reaches the host through INPUT and is dropped; `80 443` allows that hairpin. |
 | `EPHEMERAL_GUARD_INTERVAL` | `30` | Seconds between rule re-checks. Missing or changed rules are reinstalled. |
 

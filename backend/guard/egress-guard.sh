@@ -27,9 +27,22 @@
 # - Only NEW connections are matched, against the conntrack ORIGINAL
 #   destination (--ctorigdst): replies pass, and a hairpin to the host's
 #   public IP that Docker DNATs to Traefik is judged by the public IP.
-# - Intra-network traffic (in and out on the same guarded bridge
-#   wildcard) is returned untouched; Docker's isolation chains still
-#   drop cross-network traffic after us.
+# - Only *bridged* traffic (L2, between ports of one guarded bridge,
+#   `-m physdev --physdev-is-bridged`) is returned untouched. Routed
+#   traffic between two guarded networks (eph-a -> eph-b) is not, so it
+#   hits the drops below as well as Docker's isolation chains (defense in
+#   depth for W2.1). physdev needs br_netfilter, which Docker loads;
+#   without br_netfilter bridged frames never reach iptables at all. If
+#   the physdev match is unavailable the guard falls back to
+#   `-i <if> -o <if> -j RETURN` (also exempts routed eph-a -> eph-b,
+#   because <if> is a wildcard) and logs it.
+# - INVALID packets (no conntrack entry, e.g. forged mid-stream TCP) are
+#   dropped too: forwarded ones to the blocked CIDRs (matched with -d, as
+#   INVALID packets have no conntrack original destination), and every
+#   INVALID packet from a guarded interface to the host.
+# - Interfaces are iptables -i patterns, so "eph+" covers every bridge
+#   whose name starts with "eph" (preview networks, ephbuild0, ...);
+#   nothing here assumes a particular suffix.
 # - Idempotent: a chain whose rules or rule count differ from the
 #   expected set is rebuilt by inserting the full set on top and then
 #   trimming the stale tail, so a config change never leaves an old
@@ -39,7 +52,13 @@
 #   EPHEMERAL_GUARD_INTERFACES      ["eph+ docker0"] guarded interfaces (iptables -i syntax)
 #   EPHEMERAL_GUARD_BLOCK_CIDRS     [RFC 1918, link-local, CGNAT, Azure wireserver]
 #   EPHEMERAL_GUARD_ALLOW_CIDRS     [""] forwarded destinations allowed before the drops
-#   EPHEMERAL_GUARD_ALLOW_DNS       [true] allow udp/tcp 53 anywhere (LAN resolvers)
+#   EPHEMERAL_GUARD_ALLOW_DNS       [true] allow udp/tcp 53 (LAN resolvers)
+#   EPHEMERAL_GUARD_DNS_SERVERS     [""] space-separated resolver IPs (IPv4 or IPv6).
+#                                    Set: port 53 is allowed only to these. Empty:
+#                                    port 53 is allowed to ANY address, which keeps
+#                                    LAN/host resolvers working without config but
+#                                    also lets PR code reach any LAN host that
+#                                    listens on 53 (and tunnel data over DNS).
 #   EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS [""] host TCP ports previews may open
 #                                    (e.g. "80 443" for a hairpin via docker-proxy)
 #   EPHEMERAL_GUARD_INTERVAL        [30] seconds between re-ensures in `run`
@@ -59,6 +78,8 @@ IPT6="${EPHEMERAL_GUARD_IP6TABLES:-ip6tables}"
 
 declare -a RULES=()
 CHANGED=0
+BRIDGED=1
+PHYSDEV_NOTED=" "
 
 log() { printf '%s egress-guard: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 
@@ -68,6 +89,10 @@ die_config() {
 }
 
 # --- configuration ----------------------------------------------------------
+
+valid_ip6() {
+  [[ "$1" =~ ^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$ && "$1" == *:*:* ]]
+}
 
 valid_cidr4() {
   local value="$1" addr prefix o1 o2 o3 o4
@@ -86,6 +111,7 @@ load_config() {
   BLOCK_CIDRS="${EPHEMERAL_GUARD_BLOCK_CIDRS:-${DEFAULT_BLOCK_CIDRS}}"
   ALLOW_CIDRS="${EPHEMERAL_GUARD_ALLOW_CIDRS:-}"
   HOST_TCP_PORTS="${EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS:-}"
+  DNS_SERVERS="$(printf '%s' "${EPHEMERAL_GUARD_DNS_SERVERS:-}" | tr '[:upper:]' '[:lower:]')"
   INTERVAL="${EPHEMERAL_GUARD_INTERVAL:-30}"
   case "$(printf '%s' "${EPHEMERAL_GUARD_ALLOW_DNS:-true}" | tr '[:upper:]' '[:lower:]')" in
     true | 1 | yes | on) ALLOW_DNS=1 ;;
@@ -99,6 +125,11 @@ load_config() {
   for item in ${BLOCK_CIDRS} ${ALLOW_CIDRS}; do
     valid_cidr4 "${item}" || die_config "IPv4 CIDR '${item}'"
   done
+  for item in ${DNS_SERVERS}; do
+    if [[ "${item}" == */* ]] || ! { valid_cidr4 "${item}" || valid_ip6 "${item}"; }; then
+      die_config "DNS server '${item}' (plain IPv4 or IPv6 address, no prefix)"
+    fi
+  done
   for item in ${HOST_TCP_PORTS}; do
     if ! [[ "${item}" =~ ^[0-9]{1,5}$ ]] || ((10#${item} < 1 || 10#${item} > 65535)); then
       die_config "TCP port '${item}'"
@@ -111,23 +142,57 @@ load_config() {
 
 # --- expected rule set -------------------------------------------------------
 
-# expected_rules <4|6> <chain>: fill RULES with the chain's rule specs, in order.
+# dns_rules <4|6> <iface>: append the port-53 exceptions for one interface.
+dns_rules() {
+  local family="$1" iface="$2" server proto
+  [[ "${ALLOW_DNS}" == 1 ]] || return 0
+  if [[ -z "${DNS_SERVERS// /}" ]]; then
+    for proto in udp tcp; do
+      RULES+=("-i ${iface} -p ${proto} -m ${proto} --dport 53 -j RETURN")
+    done
+    return 0
+  fi
+  for server in ${DNS_SERVERS}; do
+    if [[ "${family}" == 4 && "${server}" != *:* ]]; then
+      server="${server}/32"
+    elif [[ "${family}" == 6 && "${server}" == *:* ]]; then
+      server="${server}/128"
+    else
+      continue
+    fi
+    for proto in udp tcp; do
+      RULES+=("-d ${server} -i ${iface} -p ${proto} -m ${proto} --dport 53 -j RETURN")
+    done
+  done
+}
+
+# expected_rules <4|6> <chain>: fill RULES with the chain's rule specs, in
+# order (iptables save syntax: -d before -i). BRIDGED picks the intra-
+# network exemption (see the header).
 expected_rules() {
   local family="$1" chain="$2" iface cidr port
   RULES=()
   for iface in ${INTERFACES}; do
     if [[ "${chain}" == "${FWD_CHAIN}" ]]; then
-      RULES+=("-i ${iface} -o ${iface} -j RETURN")
+      if ((BRIDGED)); then
+        RULES+=("-i ${iface} -m physdev --physdev-is-bridged -j RETURN")
+      else
+        RULES+=("-i ${iface} -o ${iface} -j RETURN")
+      fi
       if [[ "${family}" == 4 ]]; then
+        for cidr in ${BLOCK_CIDRS}; do
+          RULES+=("-d ${cidr} -i ${iface} -m conntrack --ctstate INVALID -j DROP")
+        done
         for cidr in ${ALLOW_CIDRS}; do
           RULES+=("-i ${iface} -m conntrack --ctstate NEW --ctorigdst ${cidr} -j RETURN")
         done
+      else
+        RULES+=("-i ${iface} -m conntrack --ctstate INVALID -j DROP")
       fi
+    else
+      RULES+=("-i ${iface} -m conntrack --ctstate INVALID -j DROP")
     fi
-    if [[ "${ALLOW_DNS}" == 1 ]]; then
-      RULES+=("-i ${iface} -p udp -m udp --dport 53 -j RETURN")
-      RULES+=("-i ${iface} -p tcp -m tcp --dport 53 -j RETURN")
-    fi
+    dns_rules "${family}" "${iface}"
     if [[ "${chain}" == "${IN_CHAIN}" ]]; then
       for port in ${HOST_TCP_PORTS}; do
         RULES+=("-i ${iface} -p tcp -m tcp --dport $((10#${port})) -j RETURN")
@@ -245,6 +310,18 @@ ensure_chain() {
   fi
 }
 
+# physdev_mode <family> <bin> <log?>: set BRIDGED from whether this
+# iptables build has the physdev match; log the fallback once per family.
+physdev_mode() {
+  BRIDGED=1
+  ipt "$2" -m physdev -h >/dev/null 2>&1 && return 0
+  BRIDGED=0
+  if [[ "$3" == log && "${PHYSDEV_NOTED}" != *" $1 "* ]]; then
+    log "IPv$1: the iptables physdev match is unavailable (${2}); falling back to exempting all traffic in and out of the same guarded interface pattern, which includes routed traffic between guarded networks"
+    PHYSDEV_NOTED="${PHYSDEV_NOTED}$1 "
+  fi
+}
+
 v6_available() { ipt "${IPT6}" -S FORWARD >/dev/null 2>&1; }
 
 # families: print the iptables binaries to manage ("4 <bin>" / "6 <bin>").
@@ -268,6 +345,7 @@ cmd_install() {
     V6_NOTED=1
   fi
   while read -r family bin; do
+    physdev_mode "${family}" "${bin}" log
     for base in FORWARD INPUT; do
       chain="${FWD_CHAIN}"
       [[ "${base}" == INPUT ]] && chain="${IN_CHAIN}"
@@ -282,7 +360,7 @@ cmd_install() {
     return 1
   fi
   if ((CHANGED)); then
-    log "rules (re)installed: table=${TABLE} interfaces='${INTERFACES}' block='${BLOCK_CIDRS}' allow='${ALLOW_CIDRS}' dns=${ALLOW_DNS} host_tcp='${HOST_TCP_PORTS}' ipv6=$(v6_available && echo yes || echo no)"
+    log "rules (re)installed: table=${TABLE} interfaces='${INTERFACES}' block='${BLOCK_CIDRS}' allow='${ALLOW_CIDRS}' dns=${ALLOW_DNS} dns_servers='${DNS_SERVERS}' bridged_only=${BRIDGED} host_tcp='${HOST_TCP_PORTS}' ipv6=$(v6_available && echo yes || echo no)"
   fi
 }
 
@@ -290,6 +368,7 @@ cmd_check() {
   local family bin base chain
   load_config
   while read -r family bin; do
+    physdev_mode "${family}" "${bin}" quiet
     for base in FORWARD INPUT; do
       chain="${FWD_CHAIN}"
       [[ "${base}" == INPUT ]] && chain="${IN_CHAIN}"

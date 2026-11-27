@@ -170,11 +170,18 @@ preview containers and image builds from reaching your network.
   168.63.129.16 (Azure WireServer). Rules match the conntrack **original**
   destination, so a hairpin to the host's public IP that Docker rewrites to
   Traefik is judged by the public IP and allowed. Traffic within one preview
-  network (the web service talking to its own database) is not affected.
+  network (the web service talking to its own database) is not affected:
+  only bridged frames within one guarded bridge are exempt, so routed
+  traffic from one preview network to another is dropped too (falling
+  back to an interface-pair exemption, logged, where the iptables
+  `physdev` match is unavailable). Packets conntrack marks INVALID are
+  dropped to the blocked ranges and to the host.
 - **Connections to the host itself** (`INPUT`) are dropped, whatever address
   is used.
 - **Exceptions:** DNS (TCP and UDP port 53) is allowed by default
-  (`EPHEMERAL_GUARD_ALLOW_DNS`); `EPHEMERAL_GUARD_ALLOW_CIDRS` allows chosen
+  (`EPHEMERAL_GUARD_ALLOW_DNS`), to any address unless
+  `EPHEMERAL_GUARD_DNS_SERVERS` lists the resolvers (an open port 53 lets
+  PR code reach LAN hosts that listen on it); `EPHEMERAL_GUARD_ALLOW_CIDRS` allows chosen
   forwarded destinations, never the host; `EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS`
   allows chosen host ports. With Docker's default userland proxy, a preview
   that calls the host's public IP goes through `INPUT` and is dropped unless

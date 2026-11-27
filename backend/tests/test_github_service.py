@@ -810,12 +810,6 @@ class TestPRDetails:
 
             install_response = MagicMock()
             install_response.status_code = 200
-            install_count = [0]
-            def mock_get_install(*args, **kwargs):
-                install_count[0] += 1
-                if install_count[0] == 1:
-                    return install_response
-                return pr_response
 
             token_response = MagicMock()
             token_response.status_code = 201

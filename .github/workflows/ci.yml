@@ -34,6 +34,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: ruff
+        run: pip install ruff==0.8.4 && ruff check backend installer scripts
       - name: shellcheck
         run: shellcheck installer/*.sh scripts/*.sh
       - name: bash -n

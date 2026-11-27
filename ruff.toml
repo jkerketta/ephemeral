@@ -1,0 +1,11 @@
+# Minimal lint gate (PRD W5.2): syntax errors and pyflakes. Style rules
+# and mypy come after v0.1.0.
+target-version = "py312"
+extend-exclude = [".venv", ".venv-task", ".claude", "testapp"]
+
+[lint]
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+# Fixtures imported from helper modules are "redefined" as test arguments.
+"backend/tests/**" = ["F811"]

@@ -118,8 +118,11 @@ stops the smoke check and prints its fix.
 is the default. `ephemeral doctor --with-preview` additionally routes a
 throwaway `traefik/whoami` container through Traefik. Its
 `traefik-api-routers-count` check needs the Traefik API, so it fails on a
-default install; add an `api@internal` router in a
-`docker-compose.override.yml` if you want it.
+default install. The stack does not enable Traefik's API or dashboard at all
+(no `--api.*` flag), so there is nothing to expose by mistake. If you want it,
+a `docker-compose.override.yml` must both re-declare the Traefik `command:`
+list with `--api=true` added and add an `api@internal` router label, ideally
+behind basic auth.
 
 ### Step 1.4: Egress guard
 

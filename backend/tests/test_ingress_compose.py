@@ -33,7 +33,7 @@ def _args(compose: dict) -> dict[str, str]:
 
 def _env(compose: dict) -> dict[str, str]:
     env = compose["services"]["ephemeral"]["environment"]
-    return dict(item.split("=", 1) for item in env)
+    return dict(item.split("=", 1) for item in env if "=" in item)
 
 
 def _labels(compose: dict) -> dict[str, str]:
@@ -49,7 +49,8 @@ class TestTraefikStatic:
 
     def test_kept_defaults(self, compose: dict) -> None:
         args = _args(compose)
-        assert args["--api.dashboard"] == "true"
+        # H1: no Traefik API/dashboard at all (nothing to expose by mistake).
+        assert not any(key.startswith("--api") for key in args)
         assert args["--log.level"] == "INFO"
         assert args["--accesslog"] == "true"
         assert args["--providers.docker.endpoint"] == "unix:///var/run/docker.sock"

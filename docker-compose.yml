@@ -1,6 +1,8 @@
 services:
   traefik:
-    image: traefik:v3.7.13
+    # Infrastructure images are pinned by manifest-list digest (the tag is
+    # kept for readability; Compose resolves the digest). Bump both together.
+    image: traefik:v3.7.13@sha256:24841fe2de7304c149343d877d2923b4c8800a38ba015dea9174c23b20e344a0
     # v3.7.13's arm64 manifest is mislabeled (amd64 binary inside), so pin
     # the platform explicitly; Rosetta emulation is negligible for a router.
     # Override with TRAEFIK_PLATFORM in .env if needed.
@@ -15,7 +17,6 @@ services:
     # it (EPHEMERAL_INGRESS=acme); with no such router Traefik never
     # contacts Let's Encrypt. See docs/INGRESS.md.
     command:
-      - "--api.dashboard=true"
       - "--log.level=INFO"
       - "--accesslog=true"
       - "--entrypoints.web.address=:80"
@@ -43,7 +44,7 @@ services:
   # their public hostnames from the Cloudflare dashboard: route
   # *.<TRAEFIK_DOMAIN> and the webhook host to http://traefik:80.
   cloudflared:
-    image: cloudflare/cloudflared:2026.10.7
+    image: cloudflare/cloudflared:2026.10.7@sha256:4955524aeaa379e154023d5a027c250f7b35041a2e7e950cf13f144bc9b9c5ba
     profiles: ["cloudflare"]
     container_name: ephemeral-cloudflared
     command: tunnel --no-autoupdate run
@@ -102,6 +103,31 @@ services:
       - EPHEMERAL_GUARD_CONTAINER=${EPHEMERAL_GUARD_CONTAINER:-ephemeral-egress-guard}
       - EPHEMERAL_ALLOW_UNGUARDED=${EPHEMERAL_ALLOW_UNGUARDED:-false}
       - EPHEMERAL_TRAEFIK_CONTAINER=${EPHEMERAL_TRAEFIK_CONTAINER:-traefik}
+      - TRAEFIK_INTERNAL_URL=${TRAEFIK_INTERNAL_URL:-http://traefik:80}
+      - GITHUB_GIT_BASE_URL=${GITHUB_GIT_BASE_URL:-https://github.com}
+      # Every other backend setting (docs/CONFIGURATION.md). There is no
+      # env_file on purpose: .env also holds compose-only secrets such as
+      # CLOUDFLARE_TUNNEL_TOKEN that the backend must not see. Defaults
+      # equal app/config.py (pinned by tests/test_compose_env_passthrough.py).
+      - DEBUG=${DEBUG:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
+      - EPHEMERAL_METRICS=${EPHEMERAL_METRICS:-1}
+      - EPHEMERAL_IMAGE_RETENTION_DAYS=${EPHEMERAL_IMAGE_RETENTION_DAYS:-3}
+      - EPHEMERAL_MAX_CONCURRENT_BUILDS=${EPHEMERAL_MAX_CONCURRENT_BUILDS:-2}
+      - EPHEMERAL_WORKER_POLL_INTERVAL=${EPHEMERAL_WORKER_POLL_INTERVAL:-1.0}
+      - EPHEMERAL_JOB_MAX_ATTEMPTS=${EPHEMERAL_JOB_MAX_ATTEMPTS:-3}
+      - EPHEMERAL_MAX_PREVIEWS=${EPHEMERAL_MAX_PREVIEWS:-10}
+      - EPHEMERAL_PREVIEW_TTL_HOURS=${EPHEMERAL_PREVIEW_TTL_HOURS:-168}
+      - EPHEMERAL_MIN_FREE_GB=${EPHEMERAL_MIN_FREE_GB:-10.0}
+      - EPHEMERAL_DISK_GUARD_PATH=${EPHEMERAL_DISK_GUARD_PATH:-/}
+      - EPHEMERAL_BUILD_CACHE_KEEP_GB=${EPHEMERAL_BUILD_CACHE_KEEP_GB:-10.0}
+      - EPHEMERAL_RECONCILE_INTERVAL=${EPHEMERAL_RECONCILE_INTERVAL:-300.0}
+      - EPHEMERAL_RUN_BACKGROUND_LOOPS=${EPHEMERAL_RUN_BACKGROUND_LOOPS:-true}
+      # Value-less entries pass the variable through only when it is set
+      # (shell or .env); unset, the backend's own default applies.
+      - EPHEMERAL_BUILDER
+      - EPHEMERAL_MAX_SERVICES
     volumes:
       # Docker socket (read-write): the backend builds and runs preview
       # containers, removes them on teardown, and prunes stale images.
@@ -168,6 +194,7 @@ services:
       - EPHEMERAL_GUARD_BLOCK_CIDRS=${EPHEMERAL_GUARD_BLOCK_CIDRS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32}
       - EPHEMERAL_GUARD_ALLOW_CIDRS=${EPHEMERAL_GUARD_ALLOW_CIDRS:-}
       - EPHEMERAL_GUARD_ALLOW_DNS=${EPHEMERAL_GUARD_ALLOW_DNS:-true}
+      - EPHEMERAL_GUARD_DNS_SERVERS=${EPHEMERAL_GUARD_DNS_SERVERS:-}
       - EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS=${EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS:-}
       - EPHEMERAL_GUARD_INTERVAL=${EPHEMERAL_GUARD_INTERVAL:-30}
     healthcheck:
@@ -178,7 +205,7 @@ services:
       start_period: 10s
 
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     container_name: ephemeral-db
     restart: unless-stopped
     environment:

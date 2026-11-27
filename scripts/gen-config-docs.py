@@ -114,8 +114,11 @@ def compose_backend_env(compose_path: Path = COMPOSE_PATH) -> dict[str, str]:
         return {str(k).upper(): "" if v is None else str(v) for k, v in raw.items()}
     env: dict[str, str] = {}
     for entry in raw:
-        key, _, value = str(entry).partition("=")
-        env[key.strip().upper()] = value
+        key, sep, value = str(entry).partition("=")
+        key = key.strip().upper()
+        # A value-less entry ("- KEY") passes KEY through from the shell or
+        # .env when set, exactly like "${KEY}".
+        env[key] = value if sep else "${" + key + "}"
     return env
 
 

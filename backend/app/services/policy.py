@@ -244,24 +244,55 @@ def _waiting(label: str, detail: str = "") -> str:
     return f"{reason} ({detail})" if detail else reason
 
 
-async def build_authorization_refusal(
+@dataclass(frozen=True)
+class BuildAuthorization:
+    """Outcome of the build-time check: ``refusal`` (None = build) and
+    whether the PR comes from a fork. ``is_fork`` is True whenever the
+    origin could not be established (fail closed, H4)."""
+
+    refusal: str | None
+    is_fork: bool = True
+
+
+def _on_server_allowlist(owner: str, repo: str, settings: Settings) -> bool:
+    name = f"{owner}/{repo}".lower()
+    return (
+        name in settings.compose_trusted_repos_set
+        or name in settings.harden_optout_repos_set
+    )
+
+
+async def build_authorization(
     github: "GitHubService",
     owner: str,
     repo: str,
     pr_number: int,
     settings: Settings,
-) -> str | None:
-    """Build-time fork re-check (W2.4); None means the build may proceed.
+) -> BuildAuthorization:
+    """Build-time fork re-check (W2.4) plus the PR's origin (H4).
 
     Authoritative over the webhook-time check: a label survives pushes,
     so every build re-verifies, from the issue events API, that the
     newest ``labeled`` event for the fork label (with no later
     ``unlabeled``) was made by someone with write/maintain/admin access.
-    Fails closed on any API error. ``EPHEMERAL_FORK_PRS=allow`` skips it.
+    Fails closed on any API error. ``EPHEMERAL_FORK_PRS=allow`` skips the
+    label check; the origin is then looked up only when the repo is on a
+    server allowlist (the only consumer of ``is_fork``), and a failed
+    lookup means "fork" without refusing the build.
     """
     mode = fork_policy(settings)
     if mode == "allow":
-        return None
+        if not _on_server_allowlist(owner, repo, settings):
+            return BuildAuthorization(None, True)
+        try:
+            pr = await github.get_pr_details(owner, repo, pr_number)
+        except Exception:  # noqa: BLE001 - unknown origin = fork
+            logger.warning(
+                "PR %s/%s#%d origin lookup failed; treating it as a fork",
+                owner, repo, pr_number, exc_info=True,
+            )
+            return BuildAuthorization(None, True)
+        return BuildAuthorization(None, pr_is_fork(pr, owner, repo))
     label = settings.fork_label
     try:
         pr = await github.get_pr_details(owner, repo, pr_number)
@@ -270,12 +301,38 @@ async def build_authorization_refusal(
             "Build-time trust check: PR %s/%s#%d lookup failed; not building",
             owner, repo, pr_number, exc_info=True,
         )
-        return (
+        return BuildAuthorization(
             "could not verify the pull request's origin (GitHub API error); "
             "preview not built, push again to retry"
         )
     if not pr_is_fork(pr, owner, repo):
-        return None
+        return BuildAuthorization(None, False)
+    return BuildAuthorization(
+        await _fork_refusal(github, owner, repo, pr_number, pr, mode, label)
+    )
+
+
+async def build_authorization_refusal(
+    github: "GitHubService",
+    owner: str,
+    repo: str,
+    pr_number: int,
+    settings: Settings,
+) -> str | None:
+    """``build_authorization(...).refusal``; None means the build may proceed."""
+    return (await build_authorization(github, owner, repo, pr_number, settings)).refusal
+
+
+async def _fork_refusal(
+    github: "GitHubService",
+    owner: str,
+    repo: str,
+    pr_number: int,
+    pr: dict[str, Any],
+    mode: str,
+    label: str,
+) -> str | None:
+    """Fork PR: refusal reason under ``deny``/``label``, or None."""
     if mode == "deny":
         return "fork PRs are not previewed on this server (EPHEMERAL_FORK_PRS=deny)"
     current = [

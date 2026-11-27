@@ -217,17 +217,23 @@ class TestBuildAndUp:
         env_file = tmp_path / "compose.env"
         with patch("app.services.docker.subprocess.run", return_value=_ok()) as run:
             service = DockerService(settings=settings)
+            service._client = MagicMock()
+            service._client.containers.list.return_value = []
             await service.compose_build("proj", files, tmp_path, env_file)
-            await service.compose_up_wait("proj", files, tmp_path, env_file)
+            await service.compose_up_wait("proj", files, tmp_path, env_file, expected={})
         base = [
             "docker", "compose", "-p", "proj", "--env-file", str(env_file),
             "-f", str(files[0]), "-f", str(files[1]),
         ]
-        build, up = run.call_args_list
-        assert build.args[0] == [*base, "build"]
+        build, create, up = run.call_args_list
+        assert build.args[0] == [*base, "build", "--pull"]
         assert build.kwargs["timeout"] == 900
+        assert create.args[0] == [
+            *base, "up", "--no-start", "--no-build", "--pull", "never", "--remove-orphans",
+        ]
         assert up.args[0] == [
-            *base, "up", "-d", "--remove-orphans", "--wait", "--wait-timeout", "180",
+            *base, "up", "-d", "--no-build", "--no-recreate", "--pull", "never",
+            "--remove-orphans", "--wait", "--wait-timeout", "180",
         ]
         assert up.kwargs["timeout"] == 180 + 300
         assert all(c.kwargs["cwd"] == tmp_path for c in run.call_args_list)
@@ -366,7 +372,7 @@ class TestCreatePreviewStates:
     ) -> None:
         seen: list[str] = []
 
-        async def build(project, files, cwd, env_file=None):
+        async def build(project, files, cwd, env_file=None, builder=None):
             seen.append(Path(files[1]).read_text())
 
         service = _service(settings)
@@ -480,7 +486,7 @@ class TestCreatePreviewStates:
         async with sessions() as db:
             docker = DockerService(settings=settings, db_session=db)
             wire_pipeline(service, docker, tmp_path)
-            service._get_token_for_repo = AsyncMock(  # type: ignore[method-assign]
+            service.get_fetch_token = AsyncMock(  # type: ignore[method-assign]
                 side_effect=GitHubAPIError("Failed to get installation: 404", 404)
             )
             result = await service.create_preview(

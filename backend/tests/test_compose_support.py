@@ -348,7 +348,7 @@ services:
     volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
 """,
         )
-        service._enforce_compose_privilege_policy(compose_file, "owner/trusted")
+        service._enforce_compose_privilege_policy(compose_file, "owner/trusted", False)
 
     def test_unknown_repo_is_never_trusted(
         self, settings: Settings, tmp_path: Path

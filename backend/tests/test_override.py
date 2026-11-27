@@ -40,7 +40,12 @@ def _settings(**kw: Any) -> Settings:
     return Settings(github_app_id="1", github_webhook_secret="s", **kw)
 
 
-def _render(model: dict[str, Any] | None = None, settings: Settings | None = None, repo: str = REPO) -> dict[str, Any]:
+def _render(
+    model: dict[str, Any] | None = None,
+    settings: Settings | None = None,
+    repo: str = REPO,
+    **kw: Any,
+) -> dict[str, Any]:
     text = render_override(
         model or _stack(),
         settings=settings or _settings(),
@@ -50,6 +55,7 @@ def _render(model: dict[str, Any] | None = None, settings: Settings | None = Non
         preview_id="row-uuid",
         router=ROUTER,
         hostname=HOST,
+        **kw,
     )
     assert "ports: !reset []" in text
     return _parse(text)
@@ -86,7 +92,10 @@ def test_every_service_gets_ownership_limits_and_hardening() -> None:
     db = doc["services"]["db"]
     assert "ephemeral.preview" not in db["labels"]
     assert "networks" not in db and "read_only" not in db
-    assert not any(k.startswith("traefik.") for k in db["labels"])
+    # Sidecars are never routable (H1).
+    assert {k: v for k, v in db["labels"].items() if k.startswith("traefik.")} == {
+        "traefik.enable": "false"
+    }
 
 
 def test_web_service_routing_networks_and_hardening() -> None:
@@ -238,7 +247,7 @@ class TestServerSideHardenAllowlist:
 
     def test_label_honored_for_allowlisted_repo(self) -> None:
         settings = _settings(harden_optout_repos="owner/repo")
-        web = _render(self._optout_model(), settings)["services"]["web"]
+        web = _render(self._optout_model(), settings, is_fork=False)["services"]["web"]
         assert "read_only" not in web and "tmpfs" not in web
         assert web["cap_drop"] == ["ALL"]
         assert web["security_opt"] == ["no-new-privileges:true"]

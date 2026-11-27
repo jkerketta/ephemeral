@@ -563,7 +563,7 @@ class TestPreviewLifecycle:
     def _capture_overrides(mock_docker: MagicMock) -> list[str]:
         seen: list[str] = []
 
-        async def build(project, files, cwd, env_file=None):
+        async def build(project, files, cwd, env_file=None, builder=None):
             seen.append(Path(files[1]).read_text())
 
         mock_docker.compose_build = AsyncMock(side_effect=build)

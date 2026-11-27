@@ -16,7 +16,8 @@ failing step is logged and the rest still run.
    then Traefik is re-attached to every live preview's edge network (the
    one direct Docker action: recreating Traefik drops those connections);
 4. rows stuck in ``building`` > 1 h with no running job → ``failed``;
-5. GC: stale images, build cache, old deliveries and finished jobs;
+5. GC: stale images, build cache, idle per-repo builders, old deliveries
+   and finished jobs;
 6. disk guard warning and the ``ephemeral_active_previews`` gauge.
 """
 
@@ -109,6 +110,7 @@ async def run_once(
         "traefik_attached": 0,
         "stuck_failed": 0,
         "images_swept": 0,
+        "builders_removed": 0,
         "deliveries_pruned": 0,
         "jobs_pruned": 0,
         "errors": 0,
@@ -359,6 +361,28 @@ async def run_once(
     except Exception:  # noqa: BLE001
         counts["errors"] += 1
         logger.warning("Reconciler: build cache prune failed", exc_info=True)
+
+    # Isolated builders (H3): drop the builder (container, state volume,
+    # cache) of every repo with no preview containers, no building/running
+    # row and no queued job; prune the cache of the others. Skipped when
+    # the daemon could not be listed (never remove on missing evidence).
+    async def builders(session: Any) -> None:
+        assert containers is not None
+        live = {str(c["repo"]) for c in containers if c.get("repo")}
+        rows = (
+            await session.execute(
+                select(PreviewEnvironment.repository).where(
+                    PreviewEnvironment.status.in_(ACTIVE_STATUSES)
+                )
+            )
+        ).all()
+        live |= {str(repo).strip().lower() for (repo,) in rows}
+        live |= {repo for repo, _ in await _active_job_keys(session, jobs.PENDING, jobs.RUNNING)}
+        removed = await docker.gc_builders(live, settings.build_cache_keep_gb)
+        counts["builders_removed"] = len(removed or [])
+
+    if containers is not None:
+        await step("builders", builders)
 
     async def prune_rows(session: Any) -> None:
         now = datetime.now(timezone.utc)

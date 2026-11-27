@@ -41,6 +41,7 @@ def wire_pipeline(
     """Replace every pipeline step on ``docker`` with a mock (success)."""
     checkout = tmp_path / "checkout"
     service._get_token_for_repo = AsyncMock(return_value=(TOKEN, 1))
+    service.get_fetch_token = AsyncMock(return_value=TOKEN)
     # Build-time trust check (W2.4): a same-repo PR unless a test says
     # otherwise.
     service.get_pr_details = AsyncMock(side_effect=same_repo_pr)
@@ -49,7 +50,9 @@ def wire_pipeline(
     docker.prepare_compose = AsyncMock(
         return_value=(checkout / "compose.yaml", model or web_model())
     )
+    docker.ensure_builder = AsyncMock(return_value="ephemeral-b-test")
     docker.compose_build = AsyncMock()
+    docker.compose_stage = AsyncMock()
     docker.compose_up_wait = AsyncMock()
     docker.wait_ready = AsyncMock()
     docker.detach_traefik = AsyncMock(return_value=[])

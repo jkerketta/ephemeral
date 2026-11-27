@@ -1,0 +1,121 @@
+name: Release
+
+# Pushing a v* tag publishes ghcr.io/<owner>/ephemeral-backend:<version>
+# (linux/amd64, SBOM + max provenance) and a GitHub Release whose notes are
+# that version's CHANGELOG section. The tag must equal v + app.__version__.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the GitHub Release
+      packages: write # push to GHCR
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag, version and changelog
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' backend/app/__init__.py)"
+          if [ "${TAG}" != "v${version}" ]; then
+            echo "::error::tag ${TAG} does not match backend/app/__init__.py __version__ (${version})"
+            exit 1
+          fi
+          python3 scripts/changelog-section.py "${version}" CHANGELOG.md > "${RUNNER_TEMP}/changelog.md"
+          # GHCR paths must be lowercase; repository_owner keeps its case.
+          image="ghcr.io/$(printf '%s' "${OWNER}" | tr '[:upper:]' '[:lower:]')/ephemeral-backend"
+          case "${version}" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "version=${version}"
+            echo "image=${image}"
+            echo "prerelease=${prerelease}"
+            echo "tags<<EOF"
+            echo "${image}:${version}"
+            if [ "${prerelease}" = false ]; then echo "${image}:latest"; fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            EPHEMERAL_VERSION=${{ steps.meta.outputs.version }}
+            EPHEMERAL_REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.title=ephemeral-backend
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Check anonymous pull
+        env:
+          REF: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+        run: |
+          docker logout ghcr.io
+          if ! docker buildx imagetools inspect "${REF}" >/dev/null 2>&1; then
+            echo "::warning::${REF} is not anonymously pullable. New GHCR packages are private: set the package visibility to public (Package settings -> Change visibility)."
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/notes.md"
+          {
+            cat "${RUNNER_TEMP}/changelog.md"
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            python3 installer/ephemeral-cli.py install-command
+            echo '```'
+            echo
+            echo "Upgrade an existing install with \`ephemeral update --to ${TAG}\`."
+            echo "Backend image: \`${IMAGE}:${VERSION}\` (linux/amd64)."
+          } > "${notes}"
+          flags=(--title "Ephemeral ${TAG}" --notes-file "${notes}")
+          if [ "${PRERELEASE}" = true ]; then flags+=(--prerelease); fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" "${flags[@]}"
+          else
+            gh release create "${TAG}" --verify-tag "${flags[@]}"
+          fi

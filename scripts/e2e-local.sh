@@ -10,9 +10,16 @@
 #   1. opened       -> preview serves HTTP 200, comment "Preview ready"
 #   2. synchronize  -> same URL serves the new commit
 #   3. broken push  -> comment "Preview failed", old content still served
+#  3b. label hijack -> a Dockerfile LABEL traefik router is refused by the
+#                      label policy before any container changes (H1)
+#  3c. image hijack -> `image: <backend image>` on a built service is
+#                      refused; the backend image ID is unchanged (C1)
 #   4. guard        -> /health egress_guard=active, guard container healthy
 #   5. build egress -> a Dockerfile RUN step cannot reach host/LAN/metadata,
-#                      can reach the internet (W2.2 build time)
+#                      can reach the internet, public ADD works (W2.2, H3)
+#  5b. build ADD    -> builder-side ADD from the host IP / docker0 gateway
+#                      never reaches the listener; the isolated builder sits
+#                      on ephemeral-build (ephbuild0) (H3)
 #   6. run egress   -> same from inside the running preview (W2.2 runtime)
 #   7. cross-PR     -> preview 1 cannot reach preview 2; both serve (W2.1)
 #   8. guard purge  -> rules survive a guard stop; purge makes check fail;
@@ -53,6 +60,9 @@ GUARD_CONTAINER="${PROJECT}-egress-guard"
 PROD_GUARD_CONTAINER="ephemeral-egress-guard"
 E2E_IMAGE="ephemeral-e2e-backend:local"
 METADATA_IP="169.254.169.254"
+BUILD_NETWORK="ephemeral-build" # hardcoded in the backend (isolated builders)
+ADD_NONCE=""
+CREATED_BUILD_NETWORK=false
 
 TMP=""
 COMPOSE_FILE=""
@@ -107,6 +117,12 @@ remove_preview_resources() {
   # Preview images are named after the compose project: ephemeral-pr-<n>-<scope>-<service>.
   docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^ephemeral-pr-[0-9]+-e2e-app-[0-9a-f]{6}' \
     | xargs -r docker rmi -f >/dev/null 2>&1 || true
+  # The repo's isolated buildx builder (container + BuildKit state volume).
+  local builder
+  for builder in $(docker ps -a --format '{{.Names}}' | grep -E '^buildx_buildkit_ephemeral-b-e2e-app-[0-9a-f]{6}0$' || true); do
+    docker rm -f -v "${builder}" >/dev/null 2>&1 || true
+    docker volume rm -f "${builder}_state" >/dev/null 2>&1 || true
+  done
 }
 
 cleanup() {
@@ -143,6 +159,9 @@ cleanup() {
   fi
   if [[ "${CREATED_NETWORK}" == true ]]; then
     docker network rm "${PROXY_NETWORK}" >/dev/null 2>&1
+  fi
+  if [[ "${CREATED_BUILD_NETWORK}" == true ]]; then
+    docker network rm "${BUILD_NETWORK}" >/dev/null 2>&1 # fails (kept) while builders use it
   fi
   [[ -n "${MOCK_PID}" ]] && kill "${MOCK_PID}" 2>/dev/null
   [[ -n "${GIT_PID}" ]] && kill "${GIT_PID}" 2>/dev/null
@@ -246,11 +265,54 @@ pr_head() {
 }
 
 write_app() {
-  # write_app <version> [broken|probe]
+  # write_app <version> [broken|probe|add-probe|evil-label|image-hijack]
   cat >"${TMP}/work/index.html" <<EOF
 <!doctype html><title>e2e</title><p>ephemeral e2e version $1</p>
 EOF
+  rm -f "${TMP}/work/compose.yaml" # only image-hijack ships a compose file
   case "${2:-}" in
+    add-probe)
+      # H3: Dockerfile ADDs are fetched by the builder itself, not by a RUN
+      # step. Two independent stages (BuildKit runs them in parallel) fetch
+      # nonce files the host listener serves; with an isolated builder on
+      # the guarded bridge neither request may reach the listener.
+      cat >"${TMP}/work/Dockerfile" <<EOF
+FROM python:3.12-alpine AS host
+ADD http://${HOST_IP}:${LISTEN_PORT}/${ADD_NONCE}-host /x
+FROM python:3.12-alpine AS gw
+ADD http://${DOCKER0_GW}:${LISTEN_PORT}/${ADD_NONCE}-gw /x
+FROM python:3.12-alpine
+COPY --from=host /x /host
+COPY --from=gw /x /gw
+CMD ["sh", "-c", "exec python -m http.server \"\$PORT\""]
+EOF
+      ;;
+    evil-label)
+      # H1: a router smuggled in through an image label (never through
+      # compose labels, which the policy already rejects).
+      cat >"${TMP}/work/Dockerfile" <<'EOF'
+FROM python:3.12-alpine
+LABEL traefik.enable=true \
+      traefik.http.routers.evil.rule="HostRegexp(`.+`)" \
+      traefik.http.routers.evil.priority=100000
+WORKDIR /srv
+COPY index.html .
+ENV PORT=3000
+CMD ["sh", "-c", "exec python -m http.server \"$PORT\""]
+EOF
+      ;;
+    image-hijack)
+      # C1: a built service that tries to tag itself as the backend image.
+      write_app "$1"
+      cat >"${TMP}/work/compose.yaml" <<EOF
+services:
+  web:
+    build: .
+    image: ${E2E_IMAGE}
+    labels: {ephemeral.web: "true"}
+    environment: {PORT: "3000"}
+EOF
+      ;;
     broken)
       cat >"${TMP}/work/Dockerfile" <<'EOF'
 FROM python:3.12-alpine
@@ -258,13 +320,16 @@ RUN echo "intentionally broken e2e build" && exit 1
 EOF
       ;;
     probe)
-      # The RUN step probes from BuildKit's build network (docker0) and
-      # bakes the results into a file the preview serves.
+      # The RUN step probes from the build network (the isolated builder's
+      # ephbuild0 bridge, or docker0 with EPHEMERAL_BUILDER=daemon) and
+      # bakes the results into a file the preview serves. The public ADD
+      # proves builder-side fetches still reach the internet (H3).
       cp "${TMP}/probe.py" "${TMP}/work/probe.py"
       python3 -c 'import secrets; print(secrets.token_hex(16))' >"${TMP}/work/nonce.txt" # defeat the build cache
       cat >"${TMP}/work/Dockerfile" <<EOF
 FROM python:3.12-alpine
 WORKDIR /srv
+ADD ${PUBLIC_URL} public-add.html
 COPY index.html probe.py nonce.txt ./
 RUN python probe.py ${PROBE_TIMEOUT} $(build_probe_targets) > probe.txt && cat probe.txt
 ENV PORT=3000
@@ -655,6 +720,9 @@ start_stack() {
     CREATED_NETWORK=true
     log "Created network ${PROXY_NETWORK} (removed again on exit)"
   fi
+  # The backend creates the build network on the first build; remove it on
+  # exit only if it did not exist before this run.
+  docker network inspect "${BUILD_NETWORK}" >/dev/null 2>&1 || CREATED_BUILD_NETWORK=true
   # A previous aborted run may have left the project behind.
   compose down -v --remove-orphans >/dev/null 2>&1 || true
   remove_preview_resources
@@ -740,6 +808,74 @@ scenario_broken() {
     || { echo "no 'Preview failed' comment for ${SHA3:0:7}"; return 1; }
   serves 2 || { echo "old preview (version 2) no longer served after the failed build"; return 1; }
   echo "failure reported, version 2 still served"
+}
+
+scenario_label_hijack() {
+  local code sha
+  write_app 30 evil-label
+  sha="$(commit_fixture "e2e smuggled traefik image label")"
+  set_mock_head "${sha}"
+  code="$(send_webhook synchronize "${sha}")"
+  [[ "${code}" == 202 ]] || { echo "webhook returned ${code}, expected 202"; return 1; }
+  wait_until "${READY_TIMEOUT}" mock_comment_has "Preview failed" "${sha:0:7}" "label policy" \
+    || { echo "no label-policy failure comment for ${sha:0:7}"; return 1; }
+  [[ -z "$(docker ps -aq --filter "label=ephemeral.repo=${REPO_FULL}" --filter label=traefik.http.routers.evil.priority)" ]] \
+    || { echo "a container carrying the smuggled router was created"; return 1; }
+  [[ "$(preview_status "evil-$$.example.invalid")" != 200 ]] \
+    || { echo "a catch-all router answers an arbitrary host"; return 1; }
+  serves 2 || { echo "old preview (version 2) no longer served after the refused revision"; return 1; }
+  echo "image-label router refused by the label policy, version 2 still served"
+}
+
+scenario_image_hijack() {
+  local code sha before after
+  before="$(docker image inspect -f '{{.Id}}' "${E2E_IMAGE}" 2>/dev/null || true)"
+  [[ -n "${before}" ]] || { echo "backend image ${E2E_IMAGE} not found"; return 1; }
+  write_app 31 image-hijack
+  sha="$(commit_fixture "e2e built service tagged as the backend image")"
+  set_mock_head "${sha}"
+  code="$(send_webhook synchronize "${sha}")"
+  [[ "${code}" == 202 ]] || { echo "webhook returned ${code}, expected 202"; return 1; }
+  wait_until "${READY_TIMEOUT}" mock_comment_has "Preview failed" "${sha:0:7}" "reserved" \
+    || { echo "no 'reserved image' failure comment for ${sha:0:7}"; return 1; }
+  after="$(docker image inspect -f '{{.Id}}' "${E2E_IMAGE}" 2>/dev/null || true)"
+  [[ "${after}" == "${before}" ]] || { echo "${E2E_IMAGE} changed: ${before} -> ${after:-missing}"; return 1; }
+  serves 2 || { echo "old preview (version 2) no longer served after the refused revision"; return 1; }
+  echo "image: ${E2E_IMAGE} refused, backend image ID unchanged, version 2 still served"
+}
+
+scenario_build_add() {
+  [[ "${ISOLATION_ON}" == true ]] || { echo "needs a Linux Docker host (E2E_ISOLATION)"; return 3; }
+  local code sha builder nets bridge
+  ADD_NONCE="h3-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+  echo hit >"${TMP}/www/${ADD_NONCE}-host"
+  echo hit >"${TMP}/www/${ADD_NONCE}-gw"
+  # Positive control: the nonce files are reachable without the guard.
+  [[ "$(curl -s -m 3 "http://${HOST_IP}:${LISTEN_PORT}/${ADD_NONCE}-host" || true)" == hit ]] \
+    || { echo "listener does not serve the nonce file: inconclusive"; return 1; }
+  local before_lines
+  before_lines="$(wc -l <"${TMP}/listener.log")"
+  write_app 5 add-probe
+  sha="$(commit_fixture "e2e build-time ADD probe")"
+  set_mock_head "${sha}"
+  code="$(send_webhook synchronize "${sha}")"
+  [[ "${code}" == 202 ]] || { echo "webhook returned ${code}, expected 202"; return 1; }
+  # A dropped SYN only fails after the kernel's connect timeout (~2 min).
+  wait_until $((READY_TIMEOUT + 300)) mock_comment_has "Preview failed" "${sha:0:7}" \
+    || { echo "the ADD-probe build did not fail (HTTP $(preview_status))"; return 1; }
+  if tail -n +"$((before_lines + 1))" "${TMP}/listener.log" | grep -q -F "${ADD_NONCE}"; then
+    echo "a build-time ADD reached the host listener (guard bypass):"
+    grep -F "${ADD_NONCE}" "${TMP}/listener.log"
+    return 1
+  fi
+  builder="$(docker ps --format '{{.Names}}' | grep -E '^buildx_buildkit_ephemeral-b-e2e-app-[0-9a-f]{6}0$' | head -n1 || true)"
+  [[ -n "${builder}" ]] || { echo "no isolated builder container for ${REPO_FULL}"; return 1; }
+  nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "${builder}" | xargs)"
+  [[ "${nets}" == "${BUILD_NETWORK}" ]] || { echo "builder ${builder} is on '${nets}', expected ${BUILD_NETWORK}"; return 1; }
+  bridge="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "${BUILD_NETWORK}" 2>/dev/null || true)"
+  [[ "${bridge}" == ephbuild0 ]] || { echo "${BUILD_NETWORK} uses bridge '${bridge}', expected ephbuild0"; return 1; }
+  serves 4 || { echo "old preview (version 4) no longer served after the failed build"; return 1; }
+  echo "ADD from ${HOST_IP} and ${DOCKER0_GW} never reached the listener; builder ${builder} on ${BUILD_NETWORK} (ephbuild0)"
 }
 
 scenario_guard_active() {
@@ -894,8 +1030,11 @@ main() {
   refresh_shas push
   run_scenario "3 broken push -> failed, old kept" scenario_broken
   refresh_shas broken
+  run_scenario "3b image-label router refused (H1)" scenario_label_hijack
+  run_scenario "3c backend image tag refused (C1)" scenario_image_hijack
   run_scenario "4 egress guard active" scenario_guard_active
   run_scenario "5 build-time egress blocked (W2.2)" scenario_build_egress
+  run_scenario "5b build-time ADD blocked (H3)" scenario_build_add
   run_scenario "6 runtime egress blocked (W2.2)" scenario_runtime_egress
   run_scenario "7 previews isolated (W2.1)" scenario_cross_preview
   run_scenario "8 guard stop/purge/restore" scenario_guard_purge

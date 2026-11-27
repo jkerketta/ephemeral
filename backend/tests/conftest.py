@@ -109,3 +109,23 @@ def _default_notifier_is_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services.notify import LegacyNotifier
 
     monkeypatch.setattr(github_module, "StickyNotifier", LegacyNotifier)
+
+
+@pytest.fixture(autouse=True)
+def _egress_guard_active_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[None, None, None]:
+    """Unit tests must never probe the real Docker daemon for the egress
+    guard (W2.3): it reports active unless a test patches
+    ``app.services.docker.inspect_egress_guard`` itself. The probe cache
+    is cleared around every test."""
+    from app.services import docker as docker_module
+
+    docker_module.reset_guard_cache()
+    monkeypatch.setattr(
+        docker_module,
+        "inspect_egress_guard",
+        lambda settings: docker_module.GuardStatus(True, "test default"),
+    )
+    yield
+    docker_module.reset_guard_cache()

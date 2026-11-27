@@ -61,53 +61,13 @@ class TestDockerServiceClient:
                 service._get_client()
 
 
-class TestEnsureNetwork:
-    """Tests for _ensure_network."""
+class TestNoSharedProxyNetworkForPreviews:
+    """W2.1: previews never create or join the shared proxy network, so
+    the old ``_ensure_network`` helper is gone."""
 
-    @pytest.mark.asyncio
-    async def test_creates_network_if_not_exists(self, settings: Settings) -> None:
-        """Should create the ephemeral network when it doesn't exist."""
-        from docker.errors import NotFound
-
-        mock_client = MagicMock()
-        mock_client.networks.get.side_effect = NotFound("not found")
-        mock_client.networks.create.return_value = MagicMock()
-
-        service = DockerService(settings=settings)
-        service._client = mock_client
-
-        await service._ensure_network()
-
-        mock_client.networks.get.assert_called_once_with(NETWORK_NAME)
-        mock_client.networks.create.assert_called_once_with(
-            NETWORK_NAME, driver="bridge"
-        )
-
-    @pytest.mark.asyncio
-    async def test_skips_creation_if_network_exists(self, settings: Settings) -> None:
-        """Should not create the network if it already exists."""
-        mock_client = MagicMock()
-        mock_client.networks.get.return_value = MagicMock()
-
-        service = DockerService(settings=settings)
-        service._client = mock_client
-
-        await service._ensure_network()
-
-        mock_client.networks.get.assert_called_once_with(NETWORK_NAME)
-        mock_client.networks.create.assert_not_called()
-
-
-class TestEnsureNetworkErrors:
-    @pytest.mark.asyncio
-    async def test_daemon_error_becomes_service_error(self, settings: Settings) -> None:
-        from docker.errors import APIError
-
-        service = DockerService(settings=settings)
-        service._client = MagicMock()
-        service._client.networks.get.side_effect = APIError("daemon broke")
-        with pytest.raises(DockerServiceError, match="Cannot ensure network"):
-            await service._ensure_network()
+    def test_ensure_network_removed(self) -> None:
+        assert not hasattr(DockerService, "_ensure_network")
+        assert NETWORK_NAME == "ephemeral-proxy"
 
 
 class TestStopContainer:

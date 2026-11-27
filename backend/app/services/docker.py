@@ -21,8 +21,9 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -39,16 +40,37 @@ from app.models import PreviewEnvironment
 
 logger = logging.getLogger(__name__)
 
-# Shared proxy network: previews attach here so Traefik (also on this
-# network) can route them. The name must match the explicit ``name:`` in
-# the root docker-compose.yml and providers.docker.network in
-# the Traefik command in docker-compose.yml — Compose would otherwise create a per-project
-# prefixed network Traefik has no interface on.
+# Shared proxy network: Traefik, the backend and cloudflared only. The
+# name must match the explicit ``name:`` in the root docker-compose.yml
+# and providers.docker.network in the Traefik command there (the default
+# network for the backend's own router). Previews NEVER join it (W2.1):
+# each preview's web service sits on its own edge network
+# (``edge_network(project)``) and the backend connects Traefik to that.
 NETWORK_NAME = "ephemeral-proxy"
 # Control-plane network: the backend container and Postgres only.
-# Preview containers are never attached to it: the override only adds
-# the proxy network and the policy rejects non-project-local networks.
+# Preview containers are never attached to it: the override only names
+# project-local networks and the policy rejects every other network.
 CONTROL_NETWORK_NAME = "ephemeral-control"
+# Networks Traefik must never be detached from by preview cleanup.
+_RESERVED_NETWORKS = frozenset({NETWORK_NAME, CONTROL_NETWORK_NAME})
+# Linux bridge ifname for every preview network: "eph" + 12 hex = 15
+# chars (IFNAMSIZ - 1). The host egress guard matches interfaces ``eph+``.
+BRIDGE_NAME_OPT = "com.docker.network.bridge.name"
+BRIDGE_PREFIX = "eph"
+
+
+def edge_network(project: str) -> str:
+    """The preview's edge network: its project ``default`` network, the
+    one Traefik is connected to (contract C2)."""
+    return f"{project}_default"
+
+
+def bridge_ifname(network_name: str) -> str:
+    """Host bridge interface name for a preview network (contract C1)."""
+    digest = hashlib.sha1(  # noqa: S324 - naming hash, not security
+        network_name.encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{BRIDGE_PREFIX}{digest}"
 # Image repo-name prefixes owned by this service: per-SHA single-image
 # builds (ephemeral-preview:<sha>) and compose-built stack images
 # (<project>-<service> where project = ephemeral-pr-<n>-<repo>). Only
@@ -279,6 +301,88 @@ def disk_guard_reason(settings: Settings) -> str | None:
             "preview not built"
         )
     return None
+
+
+# --- Egress guard gate (W2.3, contract C3) ----------------------------------
+
+GUARD_CACHE_SECONDS = 5.0
+GUARD_CHECK_TIMEOUT = 3.0
+
+
+@dataclass(frozen=True)
+class GuardStatus:
+    """Egress guard state: ``active`` only when running AND healthy."""
+
+    active: bool
+    detail: str
+
+
+# (docker_host, container) -> (monotonic expiry, status)
+_guard_cache: dict[tuple[str, str], tuple[float, GuardStatus]] = {}
+
+
+def reset_guard_cache() -> None:
+    """Forget cached guard probes (tests, and after operator changes)."""
+    _guard_cache.clear()
+
+
+def inspect_egress_guard(settings: Settings) -> GuardStatus:
+    """Inspect the guard container. Blocking; never raises.
+
+    Any Docker API failure is "inactive" (fail closed).
+    """
+    name = settings.guard_container
+    try:
+        client = docker.DockerClient(
+            base_url=settings.docker_host, timeout=int(GUARD_CHECK_TIMEOUT)
+        )
+        try:
+            attrs = client.containers.get(name).attrs or {}
+        finally:
+            client.close()
+    except NotFound:
+        return GuardStatus(False, f"container '{name}' not found")
+    except Exception as exc:  # noqa: BLE001 - fail closed on any API error
+        return GuardStatus(False, f"Docker API error ({type(exc).__name__})")
+    state = attrs.get("State") or {}
+    status = str(state.get("Status") or "unknown")
+    if status != "running":
+        return GuardStatus(False, f"container '{name}' is {status}")
+    health = (state.get("Health") or {}).get("Status")
+    if health != "healthy":
+        return GuardStatus(
+            False, f"container '{name}' health is {health or 'not reported'}"
+        )
+    return GuardStatus(True, f"container '{name}' is running and healthy")
+
+
+async def egress_guard_status(settings: Settings | None = None) -> GuardStatus:
+    """Cached (≤ ``GUARD_CACHE_SECONDS``), time-bounded guard probe.
+
+    Runs on the default thread pool, not the docker executor, so /health
+    and the gate never queue behind long builds.
+    """
+    settings = settings or get_settings()
+    key = (settings.docker_host, settings.guard_container)
+    now = time.monotonic()
+    cached = _guard_cache.get(key)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        status = await asyncio.wait_for(
+            asyncio.to_thread(inspect_egress_guard, settings), GUARD_CHECK_TIMEOUT
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        status = GuardStatus(False, "Docker API timeout")
+    _guard_cache[key] = (time.monotonic() + GUARD_CACHE_SECONDS, status)
+    return status
+
+
+def egress_guard_label(status: GuardStatus, settings: Settings) -> str:
+    """``/health`` value: active | inactive | unguarded (C4)."""
+    if status.active:
+        return "active"
+    return "unguarded" if settings.allow_unguarded else "inactive"
 
 
 def _link_cli_plugins(home: Path) -> None:
@@ -1243,6 +1347,7 @@ def render_override(
     preview_id: str,
     router: str,
     hostname: str,
+    project: str | None = None,
 ) -> str:
     """Render the generated override file (plan §1.8) as YAML text.
 
@@ -1250,19 +1355,28 @@ def render_override(
     ``ports`` (Compose ≥ 2.24). Every service gets ownership labels,
     resource limits, ``cap_drop: [ALL]``, ``no-new-privileges``, no host
     ports and a restart policy; the web service additionally gets the
-    Traefik router labels, the proxy network and (unless the repo is on
-    the harden opt-out allowlist AND sets ``ephemeral.harden=false``)
-    ``read_only`` + a ``/tmp`` tmpfs.
+    Traefik router labels, its project's ``default`` (edge) network and
+    (unless the repo is on the harden opt-out allowlist AND sets
+    ``ephemeral.harden=false``) ``read_only`` + a ``/tmp`` tmpfs.
+
+    Every network of the project (``default`` included) is forced to an
+    explicit project-scoped ``name: <project>_<key>``, ``external: false``
+    and an ``eph<hash12>`` bridge name (contract C1): the override is the
+    last compose file, so these values win over anything the PR set.
+    ``project`` defaults to the normalized model's ``name``.
     """
     from app.services.ingress import router_labels
 
+    project = project or str(model.get("name") or "")
+    if not project:
+        raise DockerServiceError("compose model has no project name")
     services = model.get("services") or {}
     web = web_service_name(model)
     web_service = services[web]
     if web_service.get("network_mode") is not None:
         raise DockerServiceError(
-            f"web service '{web}' cannot use network_mode: it must join the "
-            "proxy network"
+            f"web service '{web}' cannot use network_mode: it must join its "
+            "project's default (edge) network"
         )
     repo = repo_full_name.strip().lower()
     ownership = {
@@ -1288,7 +1402,6 @@ def render_override(
             )
 
     lines = ["# generated by ephemeral: never edit; one per (repo, pr)", "services:"]
-    uses_default = False
     for name in sorted(services, key=str):
         service = services[name] if isinstance(services[name], dict) else {}
         labels = {k: _compose_literal(v) for k, v in ownership.items()}
@@ -1300,7 +1413,13 @@ def render_override(
                     "ephemeral.preview": "true",
                     WEB_LABEL_KEY: WEB_LABEL_VALUE,
                     # router_labels already escapes "$" where needed.
-                    **router_labels(router, hostname, port, settings),
+                    **router_labels(
+                        router,
+                        hostname,
+                        port,
+                        settings,
+                        network=_compose_literal(edge_network(project)),
+                    ),
                 }
             )
         limits = _limit_values(service, settings)
@@ -1326,22 +1445,27 @@ def render_override(
             elif isinstance(declared, list) and declared:
                 nets = [str(n) for n in declared]
             else:
-                nets = ["default"]
-            if NETWORK_NAME not in nets:
-                nets.append(NETWORK_NAME)
-            uses_default = "default" in nets
+                nets = []
+            # The edge network is always joined: Traefik reaches the web
+            # service there and nowhere else (C2).
+            if "default" not in nets:
+                nets.append("default")
             lines.append(f"    networks: [{', '.join(_yaml_str(n) for n in nets)}]")
             if harden:
                 lines.append("    read_only: true")
                 lines.append('    tmpfs: ["/tmp:size=64m"]')
-    lines += [
-        "networks:",
-        f"  {_yaml_str(NETWORK_NAME)}:",
-        "    external: true",
-        f"    name: {_yaml_str(NETWORK_NAME)}",
-    ]
-    if uses_default:
-        lines.append('  "default": {}')
+    declared = model.get("networks")
+    keys = {str(k) for k in declared} if isinstance(declared, dict) else set()
+    lines.append("networks:")
+    for key in sorted(keys | {"default"}):
+        full = f"{project}_{key}"
+        lines += [
+            f"  {_yaml_str(key)}:",
+            f"    name: {_yaml_str(_compose_literal(full))}",
+            "    external: false",
+            "    driver_opts:",
+            f"      {_yaml_str(BRIDGE_NAME_OPT)}: {_yaml_str(bridge_ifname(full))}",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -1486,28 +1610,122 @@ class DockerService:
                 ) from exc
         return self._client
 
-    async def _ensure_network(self) -> None:
-        """Create the shared proxy network if it doesn't exist.
+    # --- Traefik ↔ per-preview edge network (W2.1, contract C2) ---------
 
-        In the compose deployment the network already exists (the root
-        docker-compose.yml declares it with the explicit name); this
-        covers host-run backends and standalone setups.
+    def _traefik_sync(self, client: Any) -> Any:
+        return client.containers.get(self._settings.traefik_container)
+
+    @staticmethod
+    def _attached_networks(container: Any) -> dict[str, Any]:
+        attrs = getattr(container, "attrs", None) or {}
+        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        return networks if isinstance(networks, dict) else {}
+
+    def _connect_traefik_sync(self, network: str) -> bool:
+        """Attach the Traefik container to ``network``. Runs in thread pool.
+
+        Idempotent: already attached (or Docker answering "already
+        exists") is success. Returns True when a new connection was made.
+        Raises DockerServiceError when Traefik or the network is missing
+        or the daemon refuses, so the preview is not reported ready.
         """
-        def _create() -> None:
+        if network in _RESERVED_NETWORKS:
+            raise DockerServiceError(f"refusing to manage reserved network '{network}'")
+        name = self._settings.traefik_container
+        try:
             client = self._get_client()
-            try:
-                try:
-                    client.networks.get(NETWORK_NAME)
-                    logger.debug("Network '%s' already exists", NETWORK_NAME)
-                except NotFound:
-                    client.networks.create(NETWORK_NAME, driver="bridge")
-                    logger.info("Created network '%s'", NETWORK_NAME)
-            except DockerException as exc:
-                raise DockerServiceError(
-                    f"Cannot ensure network '{NETWORK_NAME}': {exc}"
-                ) from exc
+            traefik = self._traefik_sync(client)
+            if network in self._attached_networks(traefik):
+                return False
+            client.api.connect_container_to_network(traefik.id, network)
+        except NotFound as exc:
+            raise DockerServiceError(
+                f"cannot connect Traefik container '{name}' to network "
+                f"'{network}': not found (check EPHEMERAL_TRAEFIK_CONTAINER)"
+            ) from exc
+        except DockerException as exc:
+            text = str(exc).lower()
+            if "already exists" in text or "already attached" in text:
+                return False
+            raise DockerServiceError(
+                f"cannot connect Traefik container '{name}' to network "
+                f"'{network}': {exc}"
+            ) from exc
+        logger.info("Connected Traefik (%s) to preview network %s", name, network)
+        return True
 
-        await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _create)
+    async def connect_traefik(self, project: str) -> bool:
+        """Connect Traefik to ``project``'s edge network (after ``up``)."""
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._connect_traefik_sync, edge_network(project)
+        )
+
+    def _ensure_traefik_edges_sync(self, projects: list[str]) -> int:
+        """Re-attach Traefik to each project's edge network; best effort.
+
+        Recreating the Traefik container drops every connection the
+        backend made, so the reconciler calls this each pass. Returns the
+        number of new connections; failures are logged, never raised.
+        """
+        connected = 0
+        for project in sorted(set(projects)):
+            try:
+                if self._connect_traefik_sync(edge_network(project)):
+                    connected += 1
+            except DockerServiceError as exc:
+                logger.warning("Traefik edge re-attach skipped: %s", exc)
+        return connected
+
+    async def ensure_traefik_edges(self, projects: list[str]) -> int:
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._ensure_traefik_edges_sync, list(projects)
+        )
+
+    def _detach_traefik_sync(self, project: str) -> list[str]:
+        """Disconnect Traefik from every ``<project>_*`` network.
+
+        Must run before any ``compose down``/network removal: a foreign
+        endpoint makes the removal fail with "active endpoints". Best
+        effort: "not connected"/missing Traefik is fine and every daemon
+        error is logged, never raised. Returns the networks detached.
+        """
+        prefix = f"{project}_"
+        name = self._settings.traefik_container
+        try:
+            client = self._get_client()
+            traefik = self._traefik_sync(client)
+        except NotFound:
+            logger.debug("Traefik container '%s' not found; nothing to detach", name)
+            return []
+        except (DockerException, DockerServiceError) as exc:
+            logger.warning("Cannot inspect Traefik container '%s': %s", name, exc)
+            return []
+        detached: list[str] = []
+        for network in sorted(self._attached_networks(traefik)):
+            if not network.startswith(prefix) or network in _RESERVED_NETWORKS:
+                continue
+            try:
+                client.api.disconnect_container_from_network(
+                    traefik.id, network, force=True
+                )
+            except NotFound:
+                continue
+            except DockerException as exc:
+                if "not connected" in str(exc).lower():
+                    continue
+                logger.warning(
+                    "Could not disconnect Traefik from %s: %s", network, exc
+                )
+                continue
+            detached.append(network)
+        if detached:
+            logger.info("Disconnected Traefik from %s", ", ".join(detached))
+        return detached
+
+    async def detach_traefik(self, project: str) -> list[str]:
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._detach_traefik_sync, project
+        )
 
     # --- Docker Compose stack support (Phase 4) ---
 
@@ -1575,7 +1793,11 @@ class DockerService:
         When ``compose_file`` is given it is passed explicitly via ``-f``;
         otherwise Compose falls back to the project metadata stored on the
         running containers' labels (used by teardown, which has no checkout).
+
+        Traefik is disconnected from the project's networks first (C2);
+        otherwise Compose cannot remove them ("active endpoints").
         """
+        self._detach_traefik_sync(project)
         down_cmd = ["docker", "compose", "-p", project]
         if compose_file is not None:
             down_cmd += ["-f", str(compose_file)]
@@ -2271,9 +2493,18 @@ class DockerService:
 
         def _remove() -> int:
             removed = 0
-            for container in self._labeled_preview_containers(
+            containers = self._labeled_preview_containers(
                 repo_full_name, f"ephemeral.pr={pr_number}"
-            ):
+            )
+            projects = {
+                str(labels["com.docker.compose.project"])
+                for c in containers
+                if isinstance(labels := getattr(c, "labels", None) or {}, dict)
+                and labels.get("com.docker.compose.project")
+            }
+            for project in sorted(projects):
+                self._detach_traefik_sync(project)
+            for container in containers:
                 try:
                     if self._remove_owned_container_sync(
                         container, repo_full_name, pr_number

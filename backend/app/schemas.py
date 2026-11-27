@@ -11,6 +11,9 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     webhook: str = "configured"
+    # Egress guard (W2.2/W2.3): "active" | "inactive" | "unguarded"
+    # (inactive while EPHEMERAL_ALLOW_UNGUARDED=true).
+    egress_guard: str = "inactive"
 
 
 class WebhookPayload(BaseModel):

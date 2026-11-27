@@ -549,6 +549,7 @@ class TestComposeDown:
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
 
         with patch(
             "app.services.docker.subprocess.run",
@@ -567,6 +568,7 @@ class TestComposeDown:
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
         compose_file = tmp_path / "compose.yml"
 
         with patch(
@@ -583,6 +585,7 @@ class TestComposeDown:
 
     def test_raises_on_failure(self, settings: Settings, tmp_path: Path) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
         error = subprocess.CalledProcessError(
             returncode=1, cmd=["docker", "compose", "down"], stderr=b"err"
         )

@@ -87,7 +87,12 @@ guard_oneoff() {
 # --- cleanup --------------------------------------------------------------
 
 remove_preview_resources() {
-  local projects project
+  local projects project net
+  # Traefik is attached to each preview's edge network (C2); detach it or
+  # the networks cannot be removed after an aborted run.
+  for net in $(docker network ls --format '{{.Name}}' | grep -E '^ephemeral-pr-[0-9]+-e2e-app-[0-9a-f]{6}_' || true); do
+    docker network disconnect -f "${net}" "${PROJECT}-traefik" >/dev/null 2>&1 || true
+  done
   projects="$(docker ps -a --filter "label=ephemeral.repo=${REPO_FULL}" \
     --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | sort -u)"
   for project in ${projects}; do
@@ -97,6 +102,8 @@ remove_preview_resources() {
   docker ps -aq --filter "label=ephemeral.repo=${REPO_FULL}" | xargs -r docker rm -f >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=ephemeral.repo=${REPO_FULL}" | xargs -r docker volume rm -f >/dev/null 2>&1 || true
   docker network ls -q --filter "label=ephemeral.repo=${REPO_FULL}" | xargs -r docker network rm >/dev/null 2>&1 || true
+  docker network ls --format '{{.Name}}' | grep -E '^ephemeral-pr-[0-9]+-e2e-app-[0-9a-f]{6}_' \
+    | xargs -r docker network rm >/dev/null 2>&1 || true
   # Preview images are named after the compose project: ephemeral-pr-<n>-<scope>-<service>.
   docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^ephemeral-pr-[0-9]+-e2e-app-[0-9a-f]{6}' \
     | xargs -r docker rmi -f >/dev/null 2>&1 || true

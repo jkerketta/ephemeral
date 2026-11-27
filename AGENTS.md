@@ -29,6 +29,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 ## Current roadmap
 
 - v0.1.0 launch: `docs/history/plans/2026-11-26-public-launch-prd.md` (requirement IDs W*/D* are cross-referenced in commits/tests; §7 is the post-launch roadmap). Earlier V2 plan and gap assessment: `docs/history/plans/2026-11-23-v2-production-readiness.md`, `docs/history/STATUS-2026-11-23.md` (finding IDs S*/R*/O*).
+- Releases: `docs/RELEASING.md` (version-bump checklist, `release` environment, admin-only `v*` tags, cosign keyless signing). Workflow `uses:` are SHA-pinned with `# vX.Y.Z` comments and infra images in docker-compose.yml are `tag@sha256:` pinned (both enforced by tests); keep `${{ }}` out of `run:` blocks.
 - Live e2e without real GitHub: `scripts/e2e-local.sh` (mock GitHub API via `GITHUB_API_BASE_URL`, isolated `ephemeral-e2e` project; see docs/E2E.md).
 
 ## Maintaining this file

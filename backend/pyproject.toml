@@ -4,3 +4,9 @@ testpaths = ["tests"]
 
 [tool.pytest.ini_options.markers]
 asyncio = "mark test as asyncio"
+
+[tool.coverage.run]
+# SQLAlchemy's asyncio layer switches greenlets inside every awaited
+# session call; without this, coverage stops tracing a coroutine after
+# its first DB await (e.g. the webhook dispatch after record_delivery).
+concurrency = ["thread", "greenlet"]

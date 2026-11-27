@@ -193,6 +193,47 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- v0.1 build isolation (security review C1, H1-H3, L3) ---------
+    # "isolated": every build runs in a per-repo docker-container buildx
+    # builder on the guarded ``ephemeral-build`` bridge (ephbuild0), so
+    # build-time fetches pass the egress guard and caches are per repo.
+    # "daemon": the daemon's embedded BuildKit (build-time fetches are
+    # NOT guarded). Unknown values mean "isolated".
+    builder: str = Field(
+        default="isolated",
+        validation_alias=AliasChoices("EPHEMERAL_BUILDER", "BUILDER"),
+    )
+    buildkit_image: str = Field(
+        default="moby/buildkit:buildx-stable-1",
+        validation_alias=AliasChoices("EPHEMERAL_BUILDKIT_IMAGE", "BUILDKIT_IMAGE"),
+    )
+    # Resource caps for each isolated builder container ("" = no cap).
+    builder_memory: str = Field(
+        default="2g",
+        validation_alias=AliasChoices("EPHEMERAL_BUILDER_MEMORY", "BUILDER_MEMORY"),
+    )
+    builder_cpus: str = Field(
+        default="2",
+        validation_alias=AliasChoices("EPHEMERAL_BUILDER_CPUS", "BUILDER_CPUS"),
+    )
+    # Most services one preview project may define.
+    max_services: int = Field(
+        default=20,
+        validation_alias=AliasChoices("EPHEMERAL_MAX_SERVICES", "MAX_SERVICES"),
+    )
+    # The backend image repository (same variable docker-compose.yml uses):
+    # previews may never reference or overwrite it.
+    backend_image: str = Field(
+        default="ghcr.io/jkerketta/ephemeral-backend",
+        validation_alias=AliasChoices("EPHEMERAL_IMAGE"),
+    )
+
+    @property
+    def builder_mode(self) -> str:
+        """``isolated`` or ``daemon``; anything else fails closed."""
+        mode = (self.builder or "").strip().lower()
+        return "daemon" if mode == "daemon" else "isolated"
+
     # --- V2 Phase C (plan C1-C4) -------------------------------------
     # Durable job worker: concurrent builds across distinct PRs (one job
     # per PR at a time), poll interval, retry budget before "dead".

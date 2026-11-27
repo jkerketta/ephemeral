@@ -31,11 +31,20 @@ EXCLUDED = {
     "github_app_private_key_path": "fixed container path",
 }
 
-# Not Settings fields (yet) but read by the backend: must be passed.
-EXTRA_PASSTHROUGH = {
+# Not Settings fields but read by the backend: must be passed.
+EXTRA_PASSTHROUGH: dict[str, str | None] = {
     "EPHEMERAL_METRICS": "1",  # routers/metrics.py reads os.environ
-    "EPHEMERAL_BUILDER": None,  # value-less pass-through (backend default)
-    "EPHEMERAL_MAX_SERVICES": None,
+}
+
+# Settings added by the isolated-builder work: pinned by name so a rename
+# on either side fails here rather than silently going dead.
+REQUIRED_NAMES = {
+    "EPHEMERAL_BUILDER",
+    "EPHEMERAL_MAX_SERVICES",
+    "EPHEMERAL_IMAGE",
+    "EPHEMERAL_BUILDKIT_IMAGE",
+    "EPHEMERAL_BUILDER_MEMORY",
+    "EPHEMERAL_BUILDER_CPUS",
 }
 
 _REF = re.compile(r"^\$\{(?P<name>[A-Z0-9_]+):-(?P<default>.*)\}$")
@@ -112,6 +121,13 @@ def test_extra_backend_variables_are_passed(
         assert backend_env[var] == f"${{{var}:-{default}}}"
 
 
+def test_builder_settings_are_passed_through(
+    backend_env: dict[str, str | None],
+) -> None:
+    missing = sorted(REQUIRED_NAMES - set(backend_env))
+    assert not missing, missing
+
+
 def test_compose_only_secrets_stay_out_of_the_backend(
     backend_env: dict[str, str | None],
 ) -> None:
@@ -155,7 +171,7 @@ def test_traefik_platform_pin_is_kept(compose: dict) -> None:
     assert traefik["platform"] == "${TRAEFIK_PLATFORM:-linux/amd64}"
 
 
-def test_config_docs_treat_value_less_entries_as_dotenv() -> None:
+def test_config_docs_treat_value_less_entries_as_dotenv(tmp_path: Path) -> None:
     import importlib.util
     import sys
 
@@ -166,6 +182,11 @@ def test_config_docs_treat_value_less_entries_as_dotenv() -> None:
     gen = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = gen
     spec.loader.exec_module(gen)
-    env = gen.compose_backend_env()
-    assert env["EPHEMERAL_BUILDER"] == "${EPHEMERAL_BUILDER}"
-    assert gen.source_of(["EPHEMERAL_BUILDER"], env) == "`.env`"
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.write_text(
+        "services:\n  ephemeral:\n    environment:\n      - FOO\n      - BAR=fixed\n"
+    )
+    env = gen.compose_backend_env(compose_file)
+    assert env == {"FOO": "${FOO}", "BAR": "fixed"}
+    assert gen.source_of(["FOO"], env) == "`.env`"
+    assert gen.source_of(["BAR"], env) == "fixed by compose"

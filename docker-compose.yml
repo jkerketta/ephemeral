@@ -124,10 +124,13 @@ services:
       - EPHEMERAL_BUILD_CACHE_KEEP_GB=${EPHEMERAL_BUILD_CACHE_KEEP_GB:-10.0}
       - EPHEMERAL_RECONCILE_INTERVAL=${EPHEMERAL_RECONCILE_INTERVAL:-300.0}
       - EPHEMERAL_RUN_BACKGROUND_LOOPS=${EPHEMERAL_RUN_BACKGROUND_LOOPS:-true}
-      # Value-less entries pass the variable through only when it is set
-      # (shell or .env); unset, the backend's own default applies.
-      - EPHEMERAL_BUILDER
-      - EPHEMERAL_MAX_SERVICES
+      - EPHEMERAL_BUILDER=${EPHEMERAL_BUILDER:-isolated}
+      - EPHEMERAL_BUILDKIT_IMAGE=${EPHEMERAL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}
+      - EPHEMERAL_BUILDER_MEMORY=${EPHEMERAL_BUILDER_MEMORY:-2g}
+      - EPHEMERAL_BUILDER_CPUS=${EPHEMERAL_BUILDER_CPUS:-2}
+      - EPHEMERAL_MAX_SERVICES=${EPHEMERAL_MAX_SERVICES:-20}
+      # Same variable that picks the image above.
+      - EPHEMERAL_IMAGE=${EPHEMERAL_IMAGE:-ghcr.io/jkerketta/ephemeral-backend}
     volumes:
       # Docker socket (read-write): the backend builds and runs preview
       # containers, removes them on teardown, and prunes stale images.

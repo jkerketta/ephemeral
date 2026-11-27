@@ -103,7 +103,13 @@ paths resolved). Anything not explicitly allowed is rejected, including:
 - network and volume names that escape the project's scope, and custom IPAM;
 - labels starting with `traefik.` or `com.docker.compose.`, and `ephemeral.`
   labels other than `ephemeral.web`, `ephemeral.port` and `ephemeral.harden`
-  (so a PR cannot claim another preview's hostname or ownership labels);
+  (so a PR cannot claim another preview's hostname or ownership labels),
+  in service labels and in `build.labels`;
+- image references that name this server's local or infrastructure images
+  (`ephemeral-*`, which covers other previews' builds, the backend image
+  and `EPHEMERAL_IMAGE`, `traefik*`, `cloudflare/cloudflared`) or a
+  `localhost`/IP-literal registry;
+- more than `EPHEMERAL_MAX_SERVICES` services (default 20);
 - `deploy` settings other than `resources.limits` for memory, CPUs and
   processes, and limits above the server maximums;
 - `shm_size` above 256 MB, a negative `oom_score_adj`, `extra_hosts` entries
@@ -112,12 +118,42 @@ paths resolved). Anything not explicitly allowed is rejected, including:
 Compose interpolation never reads the checkout's `.env` (every compose call
 gets an empty `--env-file`), and compose and git run with a minimal
 environment, so a PR cannot read the backend's secrets through `${VAR}`. The
-GitHub token used to fetch the PR is passed only through git's environment
-and scrubbed from error messages.
+GitHub token used to fetch the PR is minted for that one repository with
+read-only `contents` permission, passed only through git's environment and
+scrubbed from error messages.
 
-Repos on `EPHEMERAL_COMPOSE_TRUSTED_REPOS` skip both passes, which gives
-anyone who can push to them root on the host. Only list repos whose every
-pusher you would trust with that.
+Repos on `EPHEMERAL_COMPOSE_TRUSTED_REPOS` skip both passes for PRs from
+branches of the repo itself, which gives anyone who can push to them root on
+the host. Only list repos whose every pusher you would trust with that. Fork
+PRs are always filtered, even on a trusted repo.
+
+### Images and labels
+
+The override names every built image `<project>-<service>`, whatever the
+compose file says, so a PR can never tag its build as the backend, Traefik or
+another preview's image; builds run with `--pull`. Services that do not build
+get `pull_policy: always`, so an image planted in the local store is never
+run. Before any container is created or replaced, the backend reads the
+labels of every image the revision will run (Dockerfile `LABEL`s, base image
+labels and `build.labels` included) and refuses the revision if any
+`traefik.*` or Ephemeral-owned `ephemeral.*` label is not one it set itself;
+sidecars always get `traefik.enable=false`. The previous preview keeps
+serving. It then creates the containers without starting them, checks their
+effective labels the same way (a mismatch takes the project down and fails
+the preview), and only then starts them.
+
+### Isolated builders
+
+With `EPHEMERAL_BUILDER=isolated` (the default), each repository's previews
+build in their own BuildKit container (`docker buildx` `docker-container`
+driver, `ephemeral-b-<scope>`) on the `ephemeral-build` bridge (`ephbuild0`),
+not in the daemon's embedded BuildKit. Every build-time fetch (`ADD <url>`,
+base-image pulls, `# syntax=` frontends, `RUN` steps) therefore leaves through
+a bridge the egress guard filters, `FROM` never resolves from the host's
+local image store, and build caches are never shared between repositories.
+Idle builders are removed by the reconciler. `EPHEMERAL_BUILDER=daemon`
+restores the embedded builder and logs a warning on every build: its fetches
+come from the host network and are not filtered.
 
 ### Hardened containers
 
@@ -127,8 +163,9 @@ capabilities dropped, `no-new-privileges`, memory, CPU and process limits
 published host ports, ownership labels, and a restart policy. The web service
 also gets a read-only root filesystem with a 64 MB tmpfs on `/tmp`. The
 `ephemeral.harden=false` label on the web service removes only the read-only
-root filesystem and the `/tmp` tmpfs, and only for repos on
-`EPHEMERAL_HARDEN_OPTOUT_REPOS`; for everyone else it is ignored. The other
+root filesystem and the `/tmp` tmpfs, and only for same-repo PRs of repos on
+`EPHEMERAL_HARDEN_OPTOUT_REPOS`; for everyone else, forks included, it is
+ignored. The other
 controls always apply.
 
 ### Per-preview networks
@@ -161,8 +198,10 @@ preview containers and image builds from reaching your network.
   table is evaluated before the filter table, so Docker's own `ACCEPT` rules,
   ufw and firewalld cannot pre-empt them. Blocked attempts are dropped, so
   they time out rather than fail fast.
-- **Scope.** New connections that arrive from the preview bridges (`eph+`)
-  and from the default `docker0` bridge, which BuildKit `RUN` steps use.
+- **Scope.** New connections that arrive from the preview bridges (`eph+`,
+  which includes the isolated builders' `ephbuild0`) and from the default
+  `docker0` bridge, which the daemon's embedded BuildKit uses for `RUN` steps
+  under `EPHEMERAL_BUILDER=daemon`.
   Replies to allowed connections pass.
 - **Forwarded traffic is dropped** to 10.0.0.0/8, 172.16.0.0/12,
   192.168.0.0/16, 169.254.0.0/16 (link-local, including the

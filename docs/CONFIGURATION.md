@@ -77,6 +77,12 @@ out of date. Edit the descriptions in that script, not here.
 | `EPHEMERAL_TRAEFIK_CONTAINER` (also `TRAEFIK_CONTAINER`) | `traefik` | `.env` | Traefik container the backend connects to each preview's edge network after `up`, and disconnects before teardown. |
 | `EPHEMERAL_GUARD_CONTAINER` (also `GUARD_CONTAINER`) | `ephemeral-egress-guard` | `.env` | Egress guard container. It counts as active only while it is running and its healthcheck reports `healthy`. |
 | `EPHEMERAL_ALLOW_UNGUARDED` (also `ALLOW_UNGUARDED`) | `false` | `.env` | With an ingress other than `local`, previews are not built while the egress guard is inactive. `true` builds anyway and logs a warning: previews can then reach the LAN, the host and cloud metadata. |
+| `EPHEMERAL_BUILDER` (also `BUILDER`) | `isolated` | `.env` | `isolated` (default) builds every preview in a per-repo `docker-container` buildx builder on the guarded `ephemeral-build` bridge (`ephbuild0`), so build-time fetches, base-image pulls and `RUN` steps pass the egress guard and build caches are never shared across repos. `daemon` uses the Docker daemon's embedded BuildKit instead: build-time fetches are then NOT filtered (logged as a warning). Unknown values mean `isolated`. |
+| `EPHEMERAL_BUILDKIT_IMAGE` (also `BUILDKIT_IMAGE`) | `moby/buildkit:buildx-stable-1` | `.env` | BuildKit image of the isolated builders (pin a version for reproducible builds). |
+| `EPHEMERAL_BUILDER_MEMORY` (also `BUILDER_MEMORY`) | `2g` | `.env` | Memory limit of each isolated builder container. Empty means no limit. |
+| `EPHEMERAL_BUILDER_CPUS` (also `BUILDER_CPUS`) | `2` | `.env` | CPU limit of each isolated builder container. Empty or `0` means no limit. |
+| `EPHEMERAL_MAX_SERVICES` (also `MAX_SERVICES`) | `20` | `.env` | Most services one preview's compose project may define; larger projects are refused with a PR comment. `0` disables the cap. |
+| `EPHEMERAL_IMAGE` | `ghcr.io/jkerketta/ephemeral-backend` | `.env` | Backend image repository (also read by docker-compose.yml). Previews may never reference it, so a PR cannot overwrite the image that runs with the Docker socket. |
 | `EPHEMERAL_MAX_CONCURRENT_BUILDS` (also `MAX_CONCURRENT_BUILDS`) | `2` | `.env` | Jobs the worker runs at once, across different PRs. One PR never has two jobs running. |
 | `EPHEMERAL_WORKER_POLL_INTERVAL` (also `WORKER_POLL_INTERVAL`) | `1` | `.env` | Seconds between job-queue polls (enqueues also wake the worker immediately). |
 | `EPHEMERAL_JOB_MAX_ATTEMPTS` (also `JOB_MAX_ATTEMPTS`) | `3` | `.env` | Attempts for a job that hits an unexpected error (backoff 30 s, 2 min, 10 min) before it is marked `dead`. Build failures are never retried. |
@@ -150,4 +156,4 @@ what the rules do.
 
 | Variable | Default | Reaches the backend | Description |
 |---|---|---|---|
-| `EPHEMERAL_METRICS` | enabled | override only | `0`, `false`, `no` or `off` makes `/metrics` answer 404. |
+| `EPHEMERAL_METRICS` | enabled | `.env` | `0`, `false`, `no` or `off` makes `/metrics` answer 404. |

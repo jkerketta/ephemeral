@@ -498,7 +498,7 @@ def test_trusted_repo_skips_hardened_filter(
         ),
     ) as m:
         compose, got = service._prepare_compose_sync(
-            tmp_path, "proj", "owner/trusted"
+            tmp_path, "proj", "owner/trusted", None, False
         )
     assert m.call_count == 1  # only `config`; neither policy pass rejected
     assert compose == compose_file and got == model

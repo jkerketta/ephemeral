@@ -274,7 +274,7 @@ class TestPipelineOrder:
     async def test_override_routes_via_project_edge(self, sessions, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
         seen: list[str] = []
 
-        async def build(project, files, cwd, env_file=None):  # type: ignore[no-untyped-def]
+        async def build(project, files, cwd, env_file=None, builder=None):  # type: ignore[no-untyped-def]
             seen.append(Path(files[1]).read_text())
 
         await self._create(sessions, tmp_path, compose_build=AsyncMock(side_effect=build))
@@ -317,6 +317,7 @@ def _rec_docker(containers: list[dict[str, Any]]) -> MagicMock:
     docker.sweep_stale_images = AsyncMock(return_value=[])
     docker.prune_build_cache = AsyncMock()
     docker.ensure_traefik_edges = AsyncMock(return_value=2)
+    docker.gc_builders = AsyncMock(return_value=[])
     return docker
 
 

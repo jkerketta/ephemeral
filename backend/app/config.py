@@ -26,6 +26,10 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         populate_by_name=True,
+        # A shared .env also carries compose-only keys and keys retired
+        # by upgrades (APP_VERSION before 0.1.0); ignore them instead of
+        # refusing to start.
+        extra="ignore",
     )
 
     @property

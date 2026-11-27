@@ -108,3 +108,14 @@ class TestRepoAllowlists:
             harden_optout_repos="owner/a,, owner/b",
         )
         assert settings.harden_optout_repos_set == {"owner/a", "owner/b"}
+
+
+def test_stale_app_version_in_env_file_is_ignored(tmp_path):
+    """A pre-0.1.0 .env with APP_VERSION must not stop the backend."""
+    from app import __version__
+    from app.config import Settings
+
+    env = tmp_path / ".env"
+    env.write_text("APP_VERSION=1.0.0\nSOME_COMPOSE_ONLY_KEY=x\n")
+    settings = Settings(_env_file=str(env))
+    assert settings.app_version == __version__

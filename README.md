@@ -36,6 +36,17 @@ works with any app that runs under Docker Compose, or from a single
 - A **GitHub account** (personal or organization) where you can create a
   GitHub App.
 
+### What does it cost?
+
+Ephemeral itself is free (Apache-2.0); there's no hosted service or license
+fee. You pay only for wherever you choose to run it:
+
+| Item | Cost |
+|---|---|
+| The machine | **$0** on a spare always-on Linux box you already own; otherwise a small cloud VM is about **$4–6/month** |
+| Public HTTPS | **$0**: Cloudflare Tunnel is free. You need a domain on Cloudflare (about $10/year if you don't have one). `local` mode needs no domain at all |
+| GitHub | **$0**: a free account can create the GitHub App |
+
 > [!WARNING]
 > **Use a dedicated VM.** Ephemeral builds and runs code from pull requests,
 > and its backend controls the Docker socket, which is root-equivalent on the

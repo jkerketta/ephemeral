@@ -442,7 +442,7 @@ class TestEnsureBuilder:
         create = fake.calls[-1]
         assert create[:5] == ["docker", "buildx", "create", "--name", name]
         for opt in (f"network={BUILD_NETWORK}", "default-load=true", "memory=1g",
-                    "cpu-quota=150000", "image=moby/buildkit:buildx-stable-1"):
+                    "cpu-quota=150000", "image=moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"):
             assert opt in create
         assert create[-1] == "--bootstrap"
 

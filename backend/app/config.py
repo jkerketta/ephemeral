@@ -204,7 +204,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("EPHEMERAL_BUILDER", "BUILDER"),
     )
     buildkit_image: str = Field(
-        default="moby/buildkit:buildx-stable-1",
+        default="moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c",
         validation_alias=AliasChoices("EPHEMERAL_BUILDKIT_IMAGE", "BUILDKIT_IMAGE"),
     )
     # Resource caps for each isolated builder container ("" = no cap).

@@ -144,7 +144,7 @@ class TestMissingContainers:
             _row(1, served_sha=SHA1),  # gone → rebuild at served sha
             _row(2),  # no served_sha → commit_sha
             _row(3),  # alive
-            _row(4, stack=False),  # legacy single-image row: ignored
+            _row(4, stack=False),  # legacy pre-V2 single-container row: ignored
             _row(5),  # has a pending job
             _row(6, status="failed"),
         )

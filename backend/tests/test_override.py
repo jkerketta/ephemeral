@@ -1,5 +1,5 @@
-"""Plan §1.8: the generated override file (replaces the attach_traefik
-recreate; fixes S5, R12). Hardening/label/allowlist assertions that used
+"""Plan §1.8: the generated override file (replaces the pre-V2 web
+container recreate; fixes S5, R12). Hardening/label/allowlist assertions that used
 to target the recreated web container now target the override."""
 
 from __future__ import annotations

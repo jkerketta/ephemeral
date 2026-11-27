@@ -1,456 +1,345 @@
-# Ephemeral Live-Host Operator Runbook
+# Operator runbook
 
-Linear, start-to-finish runbook for validating Ephemeral on a real host in one
-sitting (~30 minutes). It refines the live-host sections of
-[`VALIDATION.md`](./history/VALIDATION.md) (§3 single-image flow, §4 compose flow,
-§5 concurrency spot-checks) into an ordered script: every step gives the exact
-command, the exact expected output, and a troubleshooting line for the most
-likely failure.
+A start-to-finish check of a live install (about 30 minutes): the stack, the
+egress guard, a Dockerfile-only preview, a Compose preview, and cleanup.
+Every step gives the command, the expected result, and what to do when it
+differs.
 
-Run everything below **on the host**, as a user who can talk to the Docker
-daemon. `~` refers to the install checkout (`~/.ephemeral` after the installer,
-or your dev clone).
+Run everything **on the host**, from the Ephemeral checkout (the `ephemeral`
+directory the install command cloned), as a user who can use the Docker
+daemon. Set up the install first with the [README](../README.md) quick
+start.
 
-> **Known gaps found during prep (fix before the session).** These are
-> documented, not yet fixed:
->
-> 1. ~~The `ephemeral` backend container has **no Docker socket mount and no
->    docker CLI**~~ — **fixed**: the image now ships `git`, the Docker CLI,
->    and the Compose v2 plugin, and the stack mounts the daemon socket
->    read-write (Step 0.3 verifies it). If you are upgrading an existing
->    install, run `docker compose build ephemeral` once after pulling.
-> 2. Traefik's API/dashboard is not exposed: :8080 is no longer published
->    (it served nothing: `api.dashboard` without `api.insecure` and no
->    `api@internal` router). Add the router label in Step 1.4 if you need it.
->
-> Gap 1 is verified automatically by [`scripts/smoke-check.sh`](../scripts/smoke-check.sh).
 ---
 
 ## 0. Prerequisites
 
-| # | Requirement | Minimum | Verify with |
-|---|---|---|---|
-| P1 | Host OS | Linux (any recent distro) or macOS 13+; x86_64 or arm64 | `uname -a` |
-| P2 | Docker Engine + Compose v2 plugin | Engine ≥ 24, Compose ≥ v2.21 (`ps --format` Go templates) | `docker version --format '{{.Server.Version}}' && docker compose version` |
-| P3 | Free ports on host | 80 (Traefik web) and 443 (websecure; must be reachable only in `acme` mode); 8080 is not published | `sudo lsof -iTCP:80 -sTCP:LISTEN` → no output |
-| P4 | Wildcard DNS for preview hosts | `pr-{n}-{repo}.<domain>` must resolve to the host | see DNS box below |
-| P5 | Ephemeral installed & configured | `.env` with `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `TRAEFIK_DOMAIN` set | `grep -c '^GITHUB_APP_ID=..' ~/.ephemeral/.env` → `1` |
-| P6 | GitHub App | Webhook URL pointed at your tunnel, subscribed to `pull_request`, installed on the test repos | GitHub App settings page |
-| P7 | Ingress for webhooks + previews | `EPHEMERAL_INGRESS` set ([`INGRESS.md`](./INGRESS.md)): `cloudflare-tunnel` (token + public hostnames), `acme` (DNS + ports 80/443), or `local` plus any tunnel to port 80 for webhooks | see Step 0.5 |
-| P8 | Test repos | (A) any repo with only a `Dockerfile` whose app listens on `$PORT`; (B) a compose repo — use [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app), mirrored in [`testapp/`](../testapp) | repos visible to the App installation |
+| # | Requirement | Check |
+|---|---|---|
+| P1 | Linux x86_64, dedicated to Ephemeral | `uname -sm` → `Linux x86_64` |
+| P2 | Docker Engine ≥ 24, Compose ≥ 2.24, ≥ 20 GB free, ports 80/443 free | `ephemeral preflight` |
+| P3 | `.env` configured: `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `TRAEFIK_DOMAIN`, `EPHEMERAL_INGRESS`, `EPHEMERAL_TUNNEL_HOST` | `grep -cE '^(GITHUB_APP_ID\|GITHUB_WEBHOOK_SECRET)=.' .env` → `2` |
+| P4 | Preview hostnames resolve to the host or tunnel: `*.<TRAEFIK_DOMAIN>` | [`INGRESS.md`](./INGRESS.md) |
+| P5 | GitHub App installed on the test repos, webhook at `https://<EPHEMERAL_TUNNEL_HOST>/webhook` | [`GITHUB-APP.md`](./GITHUB-APP.md) |
+| P6 | Test repos: (A) a repo with only a `Dockerfile` whose app listens on `$PORT`; (B) a Compose repo such as [`testapp/`](../testapp) | visible to the App installation |
 
-**DNS / wildcard host entry (P4).** Pick ONE:
+With `EPHEMERAL_INGRESS=local`, `TRAEFIK_DOMAIN=<host-ip>.sslip.io` makes
+every preview hostname resolve without DNS setup, and webhooks need any
+tunnel to port 80 ([`INGRESS.md`](./INGRESS.md#local)).
 
-- *sslip.io trick (zero setup):* make `TRAEFIK_DOMAIN` a wildcard-resolving
-  name such as `<host-ip>.sslip.io` (e.g. `203.0.113.10.sslip.io`). Every
-  preview hostname `pr-1-ownerrepo.203.0.113.10.sslip.io` then resolves
-  automatically, from anywhere. Set it once in `~/.ephemeral/.env`.
-- *Manual hosts entries:* add one line per preview to `/etc/hosts`
-  (`<host-ip> pr-1-ownerrepo.<domain>`). Works offline but you must add a line
-  per PR before opening it — fine for a scripted demo of two known repos.
-- *Real wildcard record:* `*.demo.example.com A <host-ip>` if you control DNS.
+**Names used below** (they match the backend):
 
-**Naming used throughout** (matches the backend): previews are served at
-`pr-{n}-{sanitized-repo}.<TRAEFIK_DOMAIN>` where `{sanitized-repo}` is the
-`owner/repo` string stripped to `[a-zA-Z0-9-]` (slashes, dots, underscores
-removed, capped at 64 chars), e.g. `jkerketta/ephemeral-test-app` →
-`jkerkettaephemeral-test-app`. Compose projects are named
-`ephemeral-pr-{n}-{sanitized-repo}`; single-image containers
-`ephemeral-pr-{n}-{sanitized-repo-short}`; preview images `ephemeral-preview:<sha-tag>`.
+- `<scope>` = `<owner>-<repo>-<hash6>`, lowercased, owner and repo cut to 20
+  characters each, for example `acme-shop-1a2b3c`.
+- Preview hostname: `pr-<n>-<scope>.<TRAEFIK_DOMAIN>`.
+- Compose project: `ephemeral-pr-<n>-<scope>`; containers
+  `ephemeral-pr-<n>-<scope>-<service>-1`; built images
+  `ephemeral-pr-<n>-<scope>-<service>`.
+- Networks: `ephemeral-pr-<n>-<scope>_default` (the edge network Traefik
+  joins) plus any the repo declares, each on a host bridge `eph<12 hex>`.
+- Labels on every preview container: `ephemeral.managed=true`,
+  `ephemeral.repo=<owner>/<repo>` (lowercase), `ephemeral.pr=<n>`,
+  `ephemeral.sha=<sha>`; the web container also has
+  `ephemeral.preview=true`.
 
-### Step 0.1 — Docker daemon up
-
-```sh
-docker version --format '{{.Server.Version}}'
-```
-
-Expected: a bare version string, e.g. `27.3.1`.
-
-If instead you see `Cannot connect to the Docker daemon`: Linux —
-`sudo systemctl enable --now docker`; macOS — launch Docker Desktop and wait
-until the whale icon stops animating, then re-run.
-
-### Step 0.2 — Ports free
-
-```sh
-sudo lsof -nP -iTCP:80 -sTCP:LISTEN || echo "port 80 free"
-```
-
-Expected: `port 80 free`.
-
-If instead you see another process listed (often `nginx`/`apache2`):
-`sudo systemctl stop nginx apache2` (Linux) or stop the conflicting app;
-re-run until free.
-
-### Step 0.3 — Backend can reach Docker
-
-```sh
-cd ~/.ephemeral
-docker compose exec ephemeral docker version --format '{{.Server.Version}}'
-```
-
-Expected: the same version string as Step 0.1 (daemon reachable from inside
-the backend container).
-
-If instead you see `OCI runtime exec failed: exec: "docker": executable file not found`:
-you are on a pre-upgrade image. Rebuild once so the image picks up the
-bundled Docker CLI + Compose plugin and the stack mounts the socket:
-
-```sh
-git -C ~/.ephemeral pull --ff-only origin HEAD
-docker compose build ephemeral && ephemeral stop && ephemeral start
-```
-
-Until rebuilt, Steps 2.x/3.x that depend on the backend orchestrating Docker
-will fail even though every other check passes.
-
-### Step 0.4 — Start the stack
+### Step 0.1: Start the stack
 
 ```sh
 ephemeral start
 ```
 
-Expected: `==> Starting the Ephemeral stack (traefik, ephemeral, db; ingress=local)...`,
-then `✔ Ephemeral is up and healthy (http://ephemeral.local).`
-(domain = your `TRAEFIK_DOMAIN`).
+Expected: `==> Starting the Ephemeral stack (...)`, then
+`✔ Ephemeral is up and healthy (http://<TRAEFIK_DOMAIN>).`
 
-If instead you see `Backend did not become healthy within 90s`:
-run `ephemeral logs ephemeral` — the two most common causes are the DB not
-being ready yet (`database system is ready to accept connections` appears
-twice before uvicorn starts) and a bad `DATABASE_URL`. Fix, then
-`ephemeral stop && ephemeral start`.
+If instead it refuses to start, the message names the missing value (webhook
+secret, tunnel token, ACME email, or a backtick in `EPHEMERAL_TUNNEL_HOST`);
+fix `.env` and re-run. If it reports `Backend did not become healthy within
+90s`, run `ephemeral logs ephemeral`. Common causes: Postgres still
+initializing, or a `POSTGRES_PASSWORD` changed after the database volume was
+created.
 
-### Step 0.5 — Tunnel up, webhook wired
+### Step 0.2: Webhooks reach the backend
 
-Follow [`INGRESS.md`](./INGRESS.md) for your `EPHEMERAL_INGRESS` mode. With
-`cloudflare-tunnel`, `ephemeral start` already runs cloudflared
-(`ephemeral logs cloudflared` shows "Registered tunnel connection"). With
-`local`, run any quick tunnel for the webhook:
+With `cloudflare-tunnel`, `ephemeral logs cloudflared` shows "Registered
+tunnel connection". Then, in the App settings, **Advanced → Recent
+Deliveries** shows the `ping` answered with `2xx`.
 
-```sh
-cloudflared tunnel --url http://localhost:80   # or: ngrok http 80
-```
-
-Expected: a public HTTPS hostname that reaches Traefik on port 80.
-
-Then point the GitHub App webhook at `https://<tunnel-hostname>/webhook`
-(App settings → Webhook). Set `EPHEMERAL_TUNNEL_HOST=<tunnel-host>` in
-`.env` (hostname only, no backticks — a backtick breaks the Traefik rule),
-then recreate the stack: `docker compose up -d` (or `ephemeral stop &&
-ephemeral start`). Webhook deliveries arrive with the tunnel's hostname in
-the `Host` header, so without this the backend router never matches and
-every delivery 404s. If instead a quick tunnel shows a port-in-use error: the
-stack isn't holding :80 (it binds via Docker, which doesn't conflict) — some
-other process owns it; revisit Step 0.2.
+If instead deliveries get `404`: `EPHEMERAL_TUNNEL_HOST` differs from the host
+GitHub delivers to (the backend router matches only it and `TRAEFIK_DOMAIN`).
+`401`: the webhook secret in `.env` differs from the App's. `503`: the App ID,
+key or secret is missing. After fixing `.env`, run `ephemeral start` and click
+**Redeliver**.
 
 ---
 
-## 1. Sanity checks (~3 min)
+## 1. Sanity checks (about 5 minutes)
 
-### Step 1.1 — Backend health through Traefik
+### Step 1.1: Health through Traefik
 
 ```sh
-curl -fsS -H 'Host: <TRAEFIK_DOMAIN>' http://localhost/health
+curl -fsS -H "Host: $(grep '^TRAEFIK_DOMAIN=' .env | cut -d= -f2)" http://127.0.0.1/health
 ```
 
-Expected: `{"status":"ok","version":"1.0.0"}`.
+Expected:
+`{"status":"ok","version":"0.1.0","webhook":"configured","egress_guard":"active"}`.
 
-If instead you see `404 page not found`: the Host header doesn't match the
-router rule — confirm the value equals `TRAEFIK_DOMAIN` from `.env`
-(`grep '^TRAEFIK_DOMAIN' ~/.ephemeral/.env`). If curl fails to connect:
-Traefik isn't listening on :80 — `docker ps --filter name=traefik` should show
-`0.0.0.0:80->80/tcp`.
+If instead `webhook` is `unconfigured`: `GITHUB_WEBHOOK_SECRET` is blank in the
+container; set it and run `ephemeral start`. If `egress_guard` is `inactive`,
+go to Step 1.4. A `404 page not found` means the `Host` header does not match
+`TRAEFIK_DOMAIN`.
 
-### Step 1.2 — Stack state
+### Step 1.2: Stack state
 
 ```sh
 ephemeral status
 ```
 
-Expected: three rows all `Up` (`traefik`, `ephemeral`, `ephemeral-db`),
-`Backend health: healthy (/health returned 200)`, and
-`0 active preview environment(s)`.
+Expected: `traefik`, `ephemeral`, `ephemeral-db` and `ephemeral-egress-guard`
+running (plus `ephemeral-cloudflared` in tunnel mode; the guard shows
+`(healthy)`), `Backend health: healthy`, and `0 active preview
+environment(s)`.
 
-If instead a container shows `Exited`: `docker logs <name>` — for
-`ephemeral-db` a stale volume from an old password is the usual cause;
-`docker compose down -v` (in `~/.ephemeral`) wipes it (destroys preview DB
-state only) then `ephemeral start`.
+If instead a container shows `Exited`: `docker logs <name>`.
 
-### Step 1.3 — One-shot automated gate
+### Step 1.3: Automated checks
 
 ```sh
-bash scripts/smoke-check.sh
+ephemeral doctor
 ```
 
-Expected: **seven** `PASS` lines — stack-up-running, backend-health-via-traefik,
-docker-daemon-from-backend, db-reachable-from-backend,
-preview-environments-table-queryable, traefik-api-responds, leftover-resource-scan
-— and exit code 0. The script fails fast: the first `FAIL` stops the run, so
-fix that check's inline remediation hint and re-run.
+Expected: `PASS` lines for host-disk-free, stack-up-running,
+backend-health-via-traefik, docker-daemon-from-backend,
+db-reachable-from-backend, preview-environments-table-queryable,
+traefik-api-responds and leftover-resource-scan, followed by the host checks
+(Docker and Compose versions, disk, ports), and exit code 0. The first `FAIL`
+stops the smoke check and prints its fix.
 
-If instead the run stops early at `FAIL docker-daemon-from-backend` on an
-upgraded install: the backend image predates the bundled Docker CLI —
-rebuild (`docker compose build ephemeral`, Step 0.3). If it stops at
-`FAIL traefik-api-responds`: apply the Step 1.4 note below (Traefik API),
-then continue. Use `--with-preview` (Step 4) once the basics pass. This
-command replaces manual re-checking for everything except the GitHub
-round-trips in §2–§3.
+`traefik-api-responds` also passes when the Traefik API is not exposed, which
+is the default. `ephemeral doctor --with-preview` additionally routes a
+throwaway `traefik/whoami` container through Traefik. Its
+`traefik-api-routers-count` check needs the Traefik API, so it fails on a
+default install; add an `api@internal` router in a
+`docker-compose.override.yml` if you want it.
 
-### Step 1.4 — Traefik API reachability *(known gap #2)*
+### Step 1.4: Egress guard
 
-The static config enables the dashboard without an insecure endpoint and
-defines no `api@internal` router, and :8080 is no longer published, so the
-API is unreachable by default. If you want the API for verification (and
-`smoke-check.sh` uses it as a fallback), add to the `ephemeral` service
-labels in `docker-compose.yml`:
-
-```yaml
-labels:
-  - "traefik.http.routers.api.rule=Host(`traefik.<TRAEFIK_DOMAIN>`)"
-  - "traefik.http.routers.api.service=api@internal"
+```sh
+docker inspect -f '{{.State.Health.Status}}' ephemeral-egress-guard
+docker exec ephemeral-egress-guard /app/guard/egress-guard.sh status
+sudo iptables -t mangle -S FORWARD | head -2
 ```
 
-then `ephemeral stop && ephemeral start`. Expected: `curl -H 'Host:
-traefik.<domain>' http://localhost/api/version` returns JSON. Skip this if
-you don't need the API — nothing else in this runbook depends on it.
+Expected: `healthy`, `active`, and `-A FORWARD -j EPHEMERAL-FWD` as the first
+rule (after the `-P FORWARD ACCEPT` policy line).
+
+If instead the guard is unhealthy: `docker logs ephemeral-egress-guard` shows
+the failing `iptables` call or an `invalid configuration` line for a bad
+`EPHEMERAL_GUARD_*` value. Until it is healthy, previews are not built with
+`cloudflare-tunnel` or `acme` ingress
+([`SECURITY-MODEL.md`](./SECURITY-MODEL.md#fail-closed-builds)).
+
+### Step 1.5: Readiness and metrics
+
+`/ready` and `/metrics` refuse every request relayed by Traefik, so call them
+directly:
+
+```sh
+docker exec ephemeral curl -fsS http://127.0.0.1:8000/ready
+docker exec ephemeral curl -fsS http://127.0.0.1:8000/metrics | grep '^ephemeral_' | head
+```
+
+Expected: `{"status":"ready","db":"ok","docker":"ok","webhook":"configured"}`
+and a few `ephemeral_*` metric lines. A Prometheus server scrapes
+`http://ephemeral:8000/metrics` from a container on the `ephemeral-proxy`
+network; any `X-Forwarded-*`, `X-Real-Ip` or `Forwarded` header, or a
+public client address, gets a 404.
 
 ---
 
-## 2. Flow A — single-Dockerfile repo (~10 min)
+## 2. Flow A: Dockerfile-only repo (about 10 minutes)
 
-Use any repo whose root has only a `Dockerfile`; the built app must listen on
-`$PORT` (the backend injects `DEFAULT_PORT`, default `3000`).
+The app must listen on `$PORT` (`DEFAULT_PORT`, default 3000). Below, `<n>`
+is the PR number and `<scope>` the repo's scope.
 
-Throughout, substitute: `<n>` = PR number, `<scope>` =
-sanitized full repo name (e.g. `ownerrepo`), `<domain>` = `TRAEFIK_DOMAIN`.
+### Step 2.1: Open the PR
 
-### Step 2.1 — Open the PR
-
-Create branch + PR on test repo (A). Within seconds:
+Open a PR on repo (A), then:
 
 ```sh
 ephemeral logs ephemeral
 ```
 
-Expected: `PR event: action=opened repo=<owner>/<name> pr=<n>` followed by
-build output lines and `Started container ephemeral-pr-<n>-...`.
+Expected: `PR event: action=opened repo=<owner>/<repo> pr=<n>`,
+`Queued upsert job ...`, then `Connected Traefik (traefik) to preview network
+ephemeral-pr-<n>-<scope>_default` and `Preview ready for pr=<n> ...`. The PR
+comment shows **Preview building**, then **Preview ready** with the link.
 
-If instead the log shows nothing new: the webhook never arrived — check the
-tunnel is still alive, the App webhook URL, and *Recent Deliveries* on the
-App settings page (redeliver manually to retry). If it shows
-`Webhook signature verification failed`: the `X-Hub-Signature-256` didn't
-match — re-copy `GITHUB_WEBHOOK_SECRET` into `~/.ephemeral/.env` and
-`ephemeral stop && ephemeral start` (tampered requests correctly get HTTP 401).
+If instead:
 
-### Step 2.2 — Container up
+- nothing is logged: the delivery never arrived (Step 0.2);
+- `PR event ignored: ... reason=...`: the trust policy skipped it (allowlist,
+  draft or fork policy; see [`GITHUB-APP.md`](./GITHUB-APP.md#trust-policy-and-fork-prs));
+- the comment says **Preview failed**: its reason and log tail say why.
+  `egress guard inactive` → Step 1.4. `host disk low` → free space or lower
+  `EPHEMERAL_MIN_FREE_GB`. `preview limit reached` → close a PR or raise
+  `EPHEMERAL_MAX_PREVIEWS`. `preview did not become ready` → the app did not
+  answer on `$PORT` within `EPHEMERAL_PREVIEW_READY_TIMEOUT`; check
+  `ephemeral logs --preview <owner>/<repo> <n>`.
 
-```sh
-docker ps --filter label=ephemeral.preview=true \
-  --format '{{.Names}}\t{{.Status}}\t{{.Image}}'
-```
-
-Expected: exactly one row: `ephemeral-pr-<n>-…	Up …	ephemeral-preview:<sha-tag>`.
-
-If instead the list is empty but logs said "Started": the container crashed
-at boot — `docker ps -a --filter label=ephemeral.preview=true` shows it with
-its exit code; `docker logs <name>` tells why (most common: app ignored
-`$PORT`).
-
-### Step 2.3 — Route live
+### Step 2.2: Containers and network
 
 ```sh
-curl -fsS -H 'Host: pr-<n>-<scope>.<domain>' http://localhost/
+ephemeral previews
+docker ps --filter label=ephemeral.pr=<n> --format '{{.Names}}\t{{.Status}}'
+docker inspect traefik --format '{{json .NetworkSettings.Networks}}' | jq 'keys'
 ```
 
-Expected: the app's response body.
+Expected: one `running` row for the PR; one container
+`ephemeral-pr-<n>-<scope>-web-1`; Traefik's networks include
+`ephemeral-proxy` and `ephemeral-pr-<n>-<scope>_default`.
 
-If instead you see `404 page not found`: Traefik has no router for that Host
-— `docker inspect ephemeral-pr-<n>-… --format '{{json .Config.Labels}}' | jq`
-must contain `traefik.http.routers.preview-<scope>-<n>.rule=Host(...)`;
-if the labels look right but routing still 404s, confirm the container is on
-the shared proxy network: `docker inspect <name> --format '{{json .NetworkSettings.Networks}}' | jq 'keys'`
-must include `ephemeral-proxy`. If DNS fails from your laptop (not via curl on the
-host), revisit prerequisite P4.
+If instead Traefik is missing the preview network, routing returns 404: run
+`ephemeral reconcile`, which reconnects Traefik to every live preview.
 
-### Step 2.4 — Comment + commit status
-
-Open the PR conversation.
-
-Expected: a comment containing `https://pr-<n>-<scope>.<domain>`; the latest
-commit carries a status/check from the App (pending → success).
-
-If instead there is no comment: `ephemeral logs ephemeral` will show a GitHub
-API error — usually an expired/missing installation token (reinstall the App)
-or a private-key path problem (`GITHUB_APP_PRIVATE_KEY_PATH` unreadable on the
-host).
-
-### Step 2.5 — Rebuild on push
-
-Push one more commit to the PR branch, then:
+### Step 2.3: Route
 
 ```sh
-docker ps --filter label="ephemeral.pr=<n>" --format '{{.ID}} {{.CreatedAt}}'
+curl -fsS -H 'Host: pr-<n>-<scope>.<TRAEFIK_DOMAIN>' http://127.0.0.1/
 ```
 
-Expected: one container, created seconds ago; same preview URL; comment/status
-refreshed.
+Expected: the app's response. Then open the HTTPS link from the PR comment on
+another device.
 
-If instead you find two containers: the per-(repo,PR) lock serializes events,
-so this means the first push never finished its teardown — check logs for
-`Failed to stop container` and file an issue.
+If instead `404 page not found`: see Step 2.2. If it works with `curl` but
+not from outside, check DNS and the tunnel's public hostnames (P4).
 
-### Step 2.6 — Teardown on close
+### Step 2.4: Push
 
-Close/merge the PR, then:
+Push a commit to the PR branch.
+
+Expected: the same comment goes to **Preview building** (it still links the
+current preview) and then **Preview ready** for the new SHA; `docker ps
+--filter label=ephemeral.pr=<n> --format '{{.Label "ephemeral.sha"}}'` shows
+the new SHA. Expect a few seconds of downtime while the container is
+replaced.
+
+Push a commit that breaks the build. Expected: **Preview failed** with the
+reason, the last log lines and "Last good preview still live", and the
+previous version still answers.
+
+### Step 2.5: Close
+
+Close the PR.
+
+Expected within a minute: the comment says **Preview removed**, and
 
 ```sh
-docker ps -a --filter label="ephemeral.pr=<n>" --format '{{.Names}}'
+docker ps -a --filter label=ephemeral.pr=<n> -q
+docker network ls --filter name=ephemeral-pr-<n>- -q
 ```
 
-Expected: no output.
+print nothing.
 
-If instead something remains: run the cleanup one-liner from §5 and check
-`ephemeral logs ephemeral` for the `closed` handler error.
+If instead something remains: `ephemeral jobs` shows the `destroy` job and its
+error; `ephemeral destroy <owner>/<repo> <n>` queues another.
 
 ---
 
-## 3. Flow B — compose-stack repo via testapp (~12 min)
+## 3. Flow B: Compose repo (about 10 minutes)
 
-Use [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app)
-(source of truth [`testapp/`](../testapp)): Next.js + Prisma + Postgres,
-web service labelled `ephemeral.web=true`, DB on tmpfs (data is throwaway).
+Use [`testapp/`](../testapp) pushed to a repo of your own: Next.js, Prisma
+and Postgres, the web service labeled `ephemeral.web=true`, the database on
+tmpfs.
 
-### Step 3.1 — Open the PR, stack comes up
+### Step 3.1: Stack up
 
-Open a PR on the test-app repo, then:
+Open a PR, wait for **Preview ready**, then:
 
 ```sh
-PROJECT=ephemeral-pr-<n>-jkerkettaephemeral-test-app
+PROJECT=ephemeral-pr-<n>-<scope>
 docker compose -p "$PROJECT" ps
+docker inspect "$PROJECT-web-1" --format '{{json .NetworkSettings.Networks}}' | jq 'keys'
 ```
 
-Expected: two services `running` (`web`, `db`).
+Expected: `web` and `db` running; the web container's only network is
+`<PROJECT>_default`. It is never on `ephemeral-proxy` or `ephemeral-control`.
 
-If instead `no such project`: the stack wasn't detected — confirm the repo
-root contains `compose.yaml`/`compose.yml`/`docker-compose.yml` and the log
-line says `Compose project '<name>' up with N containers`. If logs show
-`No container with label 'ephemeral.web=true'`: exactly one service in the
-compose file must carry that label.
+If instead the comment says the compose project was **rejected by the
+preview policy**, the reason names the offending key
+([`SECURITY-MODEL.md`](./SECURITY-MODEL.md#compose-privilege-filter)).
+`exactly one service must carry the label 'ephemeral.web=true'` means what it
+says.
 
-### Step 3.2 — Web container routed, original networks preserved
+### Step 3.2: Route and database
 
 ```sh
-docker inspect "$PROJECT"-web-1 --format '{{json .Config.Labels}}' | jq
-docker inspect "$PROJECT"-web-1 --format '{{json .NetworkSettings.Networks}}' | jq 'keys'
+curl -fsS -H "Host: pr-<n>-<scope>.<TRAEFIK_DOMAIN>" http://127.0.0.1/api/todos
 ```
 
-Expected: labels include `ephemeral.preview=true`, `ephemeral.pr=<n>`, and the
-`Host(...)` Traefik rule; networks include **both** the project network (so
-`db` DNS resolves) and `ephemeral-proxy` — and never `ephemeral-control`
-(the backend/Postgres network previews must stay off).
+Expected: a JSON array (`[]` at first). Add a todo through the UI and reload:
+it persists until the PR closes.
 
-If instead the recreated web container lost its project network: that breaks
-cross-service DNS — file an issue; `attach_traefik` is supposed to reconnect
-every original network with its aliases.
+### Step 3.3: Isolation (optional)
 
-### Step 3.3 — Route live incl. DB round-trip
+From inside the preview, the LAN, cloud metadata and the host must be
+unreachable, while the internet works. The web image needs a shell and an
+HTTP client; with `wget`:
 
 ```sh
-curl -fsS -H "Host: pr-<n>-jkerkettaephemeral-test-app.<domain>" http://localhost/api/todos
+docker exec "$PROJECT-web-1" wget -q -T 3 -O /dev/null http://169.254.169.254/ && echo reachable || echo blocked
+docker exec "$PROJECT-web-1" wget -q -T 3 -O /dev/null http://<host-lan-ip>/ && echo reachable || echo blocked
+docker exec "$PROJECT-web-1" wget -q -T 5 -O /dev/null https://example.com/ && echo reachable || echo blocked
 ```
 
-Expected: JSON array body (`[]` initially).
+Expected: `blocked`, `blocked`, `reachable`. Blocked attempts time out
+rather than fail fast. [`E2E.md`](./E2E.md) runs the same probes, including
+from a Dockerfile `RUN` step and between two previews.
 
-If instead you get `500` or connection errors from the app: the web container
-cannot reach `db` — cross-check Step 3.2's network list. If Traefik returns
-`404`, the Host-rule label is missing (Step 3.2).
-
-### Step 3.4 — CRUD through Postgres
-
-Add a todo through the UI at `https://pr-<n>-jkerkettaephemeral-test-app.<domain>`
-(or POST to `/api/todos`), toggle it done, reload the page.
-
-Expected: the todo persists across reloads (server-action round-trip through
-Postgres), lives on tmpfs so it dies with the PR.
-
-### Step 3.5 — Comment + rebuild on push
-
-The PR gets the same preview-URL comment. Push another commit:
-
-```sh
-docker compose -p "$PROJECT" ps
-```
-
-Expected: fresh container IDs (down → `up --build` ran again); URL unchanged.
-
-If instead teardown failed mid-rebuild (`Best-effort compose down failed` in
-logs): remove leftovers manually with `docker compose -p "$PROJECT" down -v`
-and reopen the event by pushing again.
-
-### Step 3.6 — Teardown WITH volume cleanup
+### Step 3.4: Close
 
 Close the PR, then:
 
 ```sh
-docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}'
-docker volume ls --format '{{.Name}}' | grep "$PROJECT"
-docker network ls --format '{{.Name}}' | grep "${PROJECT//-/_}"
-```
-
-Expected: **no output for all three** — containers gone, volumes gone (this is
-`down -v`, mandatory for stacks), compose network gone. The shared
-`ephemeral-proxy` network must still exist (other previews / Traefik depend on it):
-
-```sh
+docker ps -a --filter "label=com.docker.compose.project=$PROJECT" -q
+docker volume ls -q | grep "^$PROJECT" || true
+docker network ls -q --filter "name=$PROJECT"
 docker network ls --format '{{.Name}}' | grep -x ephemeral-proxy
 ```
 
-Expected: `ephemeral-proxy`.
-
-If instead volumes lingered: teardown fell back to best-effort mode; run the
-§5 rollback one-liner and file an issue with the log excerpt.
+Expected: nothing for the first three (containers, volumes and networks are
+gone), and `ephemeral-proxy` for the last.
 
 ---
 
-## 4. Optional: fake-preview routing check (no GitHub needed)
+## 4. Reboot (optional)
 
-Validates Traefik routing end-to-end without any webhook, using
-[`scripts/smoke-check.sh`](../scripts/smoke-check.sh):
-
-```sh
-bash scripts/smoke-check.sh --with-preview
-```
-
-Expected: all base checks PASS, plus `PASS seeded-preview-routing`,
-`PASS traefik-api-routers-count`, and `PASS seeded-preview-cleanup` (script
-removes its own `whoami` container afterwards).
-
-If instead `seeded-preview-routing` fails: Traefik's docker provider isn't
-picking up labels — verify `--providers.docker.network=ephemeral-proxy` in
-the `traefik` service's `command:` (docker-compose.yml) matches the network
-the fake container was attached to.
+Reboot the host. Expected: Docker restarts the stack (`restart:
+unless-stopped`), `ephemeral status` is healthy again, and running previews
+come back; the reconciler rebuilds any whose containers are gone and
+reconnects Traefik to their networks.
 
 ---
 
-## 5. Rollback / cleanup — one command back to pre-demo state
+## 5. Cleanup
 
-Run from `~/.ephemeral` (or the checkout). Removes every preview artifact and
-the stack itself, including the Postgres volume:
-
-```sh
-cd ~/.ephemeral && docker compose down -v --remove-orphans && docker ps -aq --filter 'label=ephemeral.preview=true' | xargs -r docker rm -f && docker volume ls -q | grep '^ephemeral-pr-' | xargs -r docker volume rm && docker images -q 'ephemeral-preview*' | xargs -r docker rmi -f
-```
-
-Verify nothing is left:
+Remove the stack, its data and the guard's firewall rules:
 
 ```sh
-docker ps -a --filter 'label=ephemeral.preview=true'; docker volume ls -q | grep '^ephemeral-pr-'; docker images -q 'ephemeral-preview*'
+ephemeral previews                       # destroy what is listed first:
+ephemeral destroy <owner>/<repo> <n>     # one per preview
+ephemeral stop --purge
+docker compose down -v                   # also deletes the Postgres volume
 ```
 
-Expected: no output from any of the three.
+`ephemeral stop` alone keeps the volumes and leaves the firewall rules in
+place (fail-safe). Check that nothing is left:
 
-If instead artifacts still match: they were created under a different project
-prefix (e.g. a manual `docker compose -p something`); list with
-`docker ps -a | grep ephemeral` and remove by hand. The host is now back to
-pre-demo state; `ephemeral start` brings the stack up again whenever needed
-(fresh empty DB).
+```sh
+docker ps -a --filter label=ephemeral.managed=true -q
+docker network ls -q --filter name=ephemeral-pr-
+sudo iptables -t mangle -S | grep EPHEMERAL || echo "no guard rules"
+```
+
+Expected: no output from the first two, and `no guard rules`. Remove any
+leftover preview by hand with
+`docker compose -p ephemeral-pr-<n>-<scope> down -v --rmi local`.

@@ -518,7 +518,7 @@ class TestPreviewLifecycle:
     async def test_teardown_preview_stops_container(
         self, settings: Settings
     ) -> None:
-        """Legacy single-image rows are still stopped by container id."""
+        """Legacy (pre-V2, single-container) rows are still stopped by container id."""
         service = GitHubService(settings)
 
         mock_record = MagicMock()

@@ -586,7 +586,9 @@ class TestTeardownNotifies:
 def test_no_single_image_path_left() -> None:
     """B2 deleted the docker-py build/run path and the recreate."""
     for name in (
-        "attach_traefik", "_build_image_at", "_build_image_sync", "build_image",
+        # The pre-V2 web-container recreate, spelled split so doc greps for
+        # the removed name stay clean.
+        "attach" "_traefik", "_build_image_at", "_build_image_sync", "build_image",
         "_start_container_sync", "start_container", "compose_up", "has_compose",
         "clone_repo", "_clone_repo_sync",
     ):

@@ -94,7 +94,7 @@ class TestPreviewScope:
         assert _stack_project("Acme/Thing", 5) == _stack_project("Acme/Thing", 5)
 
     def test_project_name_includes_owner(self) -> None:
-        # R13: the old single-image name used only the repo.
+        # R13: the old pre-V2 container name used only the repo.
         assert _stack_project("alice/app", 1) != _stack_project("bob/app", 1)
 
     def test_legacy_project_name_is_the_pre_change_scheme(self) -> None:

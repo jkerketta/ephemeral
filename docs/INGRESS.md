@@ -1,7 +1,9 @@
 # Ingress: how reviewers reach previews
 
 Every preview gets a hostname of the form
-`pr-{n}-{owner}{repo}.<TRAEFIK_DOMAIN>`. GitHub also needs one public
+`pr-<n>-<owner>-<repo>-<hash6>.<TRAEFIK_DOMAIN>` (owner and repo lowercased,
+at most 20 characters each; the hash keeps repos with similar names apart),
+for example `pr-42-acme-shop-1a2b3c.preview.example.com`. GitHub also needs one public
 **webhook host** (`EPHEMERAL_TUNNEL_HOST`) that reaches the backend. Both
 go through Traefik. `EPHEMERAL_INGRESS` decides how the outside world
 reaches Traefik, and whether the preview links Ephemeral posts are `http`
@@ -22,6 +24,13 @@ Traefik's static configuration lives in the `traefik` service's `command:`
 in `docker-compose.yml`. It defines the entrypoints `web` (:80) and
 `websecure` (:443), and an ACME resolver named `le` that only acme-mode
 routers use.
+
+Traefik reaches each preview on that preview's own network: the backend
+connects the `traefik` container to it after the stack starts and
+disconnects it before teardown. With `cloudflare-tunnel` or `acme`, previews
+are only built while the egress guard is healthy
+([`SECURITY-MODEL.md`](./SECURITY-MODEL.md#fail-closed-builds)); `local`
+builds without it and logs a warning.
 
 ---
 
@@ -118,6 +127,12 @@ and stores them in the `letsencrypt` volume.
    few seconds while its certificate is issued. Check with
    `ephemeral logs traefik`.
 
+**Previews calling public URLs on this host.** A preview that requests its
+own (or another preview's) `https://` URL connects to this host's public IP.
+With Docker's default userland proxy that connection reaches the host itself,
+which the egress guard drops. Set `EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS="80 443"`
+in `.env` to allow it ([`CONFIGURATION.md`](./CONFIGURATION.md#egress-guard)).
+
 **Rate limits.** Let's Encrypt allows about 50 certificates per registered
 domain per week, and 5 duplicate certificates per week. Every new preview
 hostname costs one. Busy repos should use a wildcard via DNS-01 instead.
@@ -159,8 +174,8 @@ Provider names and their variables are listed in Traefik's ACME docs
 ## `local`
 
 Everything stays on plain HTTP on port 80. Preview links are
-`http://pr-{n}-{owner}{repo}.<TRAEFIK_DOMAIN>`, and they only work where
-that name resolves to this machine.
+`http://pr-<n>-<owner>-<repo>-<hash6>.<TRAEFIK_DOMAIN>`, and they only work
+where that name resolves to this machine.
 
 - **Zero-setup DNS:** `TRAEFIK_DOMAIN=127.0.0.1.sslip.io` (this machine)
   or `<lan-ip>.sslip.io` (your LAN). sslip.io resolves any
@@ -176,8 +191,9 @@ that name resolves to this machine.
 ## Preview access control
 
 Previews run PR code and may show private data. With `cloudflare-tunnel` or
-`acme`, they are reachable by anyone who learns the hostname. The backend
-logs this warning once at the first webhook when that is the case:
+`acme`, they are reachable by anyone who learns the hostname, and hostnames
+are predictable. The backend logs this warning once, at the first webhook,
+when that is the case:
 
 > previews are publicly reachable; set EPHEMERAL_PREVIEW_BASIC_AUTH or
 > protect *.domain with Cloudflare Access
@@ -198,8 +214,9 @@ Your options:
   `EPHEMERAL_PREVIEW_BASIC_AUTH='reviewer:$2y$05$...'`. The single quotes
   stop docker compose from expanding the `$…` parts as variables. Do
   **not** double the `$` signs, because Ephemeral escapes them when it
-  writes the preview labels. Separate several users with commas. The setting applies to previews
-  created after the backend restarts (`ephemeral stop && ephemeral start`).
+  writes the preview labels. Separate several users with commas. Run
+  `ephemeral start` to apply it: the backend is recreated, and each preview
+  picks it up on its next build (push, or `ephemeral rebuild OWNER/REPO N`).
 
 ---
 

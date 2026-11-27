@@ -26,7 +26,7 @@ def _load_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    # Point the module at a throwaway checkout so the real ~/.ephemeral
+    # Point the module at a throwaway checkout so the real install's
     # .env can never leak into assertions.
     monkeypatch.setattr(module, "REPO_DIR", tmp_path)
     monkeypatch.setattr(module, "ENV_FILE", tmp_path / ".env")

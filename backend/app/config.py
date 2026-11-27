@@ -5,6 +5,8 @@ from functools import lru_cache
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app import __version__
+
 
 def parse_repo_list(raw: str) -> frozenset[str]:
     """Parse a comma-separated ``owner/repo`` allowlist.
@@ -26,7 +28,12 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
-    app_version: str = "1.0.0"
+    @property
+    def app_version(self) -> str:
+        """Release version from ``app.__version__``; deliberately not a
+        field, so no environment variable or stale .env can override it."""
+        return __version__
+
     app_host: str = "0.0.0.0"
     app_port: int = 8000
 

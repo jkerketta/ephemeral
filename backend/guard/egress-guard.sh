@@ -350,13 +350,20 @@ cmd_purge() {
 
 cmd_run() {
   load_config
-  trap 'log "stopping; rules are left in place (fail-safe)"; exit 0' TERM INT
+  # The handler only sets a flag: running commands inside a trap that
+  # interrupts a command substitution or a pipeline is fragile across bash
+  # versions. The loop checks the flag after every step.
+  STOPPING=0
+  trap 'STOPPING=1' TERM INT
   log "starting (interval ${INTERVAL}s)"
-  while :; do
+  while ((!STOPPING)); do
     cmd_install || log "install failed; retrying in ${INTERVAL}s"
+    ((STOPPING)) && break
     sleep "${INTERVAL}" &
     wait $! || true
   done
+  log "stopping; rules are left in place (fail-safe)"
+  exit 0
 }
 
 usage() {

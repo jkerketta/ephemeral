@@ -3,9 +3,11 @@
 Every preview is a Compose project: the PR head is fetched from the base
 repo (``refs/pull/<n>/head``), the compose file (or one synthesized for a
 bare Dockerfile) is policed twice (raw YAML, then the normalized model),
-a generated override file adds ownership labels, limits, hardening and
-Traefik routing, then ``build`` → ``up --wait`` → HTTP readiness probe.
-Also: teardown helpers, label sweeps and the stale-image sweep.
+a generated override file adds ownership labels, limits, hardening,
+project-scoped ``eph*`` networks and Traefik routing, then ``build`` →
+``up --wait`` → Traefik joins the preview's edge network → HTTP readiness
+probe. Also: the egress-guard probe, teardown helpers (Traefik detach
+first), label sweeps and the stale-image sweep.
 """
 
 from __future__ import annotations

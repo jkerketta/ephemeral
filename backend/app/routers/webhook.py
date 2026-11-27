@@ -250,6 +250,8 @@ async def handle_pull_request(
 
     owner, repo = event.repository_full_name.split("/", 1)
 
+    # Early filter only: create_preview re-verifies the labeler from the
+    # issue events API before every build (W2.4, policy.build_authorization_refusal).
     if decision.check_maintainer and not await is_maintainer(
         get_github_service(), owner, repo, event.sender_login
     ):

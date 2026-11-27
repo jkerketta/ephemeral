@@ -5,6 +5,11 @@ to a :class:`Decision`. The one input it cannot know offline — whether
 the person who added the fork label may authorize a build — is flagged
 via ``Decision.check_maintainer`` and resolved by the caller with
 :func:`is_maintainer`.
+
+That webhook-time check is a cheap early filter only. The authoritative
+gate is :func:`build_authorization_refusal`, run by the pipeline before
+every build (W2.4): a label outlives the event that added it, so each
+build re-derives who added it from the issue events API.
 """
 
 from __future__ import annotations

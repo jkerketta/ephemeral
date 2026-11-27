@@ -301,7 +301,7 @@ def test_cmd_init_end_to_end_without_leaking_secrets(cli, tmp_path, monkeypatch,
     (tmp_path / ".env").write_text("GITHUB_APP_ID=1\n")
     captured = {}
 
-    def fake_flow(manifest_for, *, org, open_browser):
+    def fake_flow(manifest_for, *, org, open_browser, **_kw):
         captured["manifest"] = manifest_for("http://127.0.0.1:1/callback")
         captured["org"] = org
         return dict(CONVERSION)
@@ -320,7 +320,7 @@ def test_cmd_init_uses_env_tunnel_host(cli, tmp_path, monkeypatch, capsys) -> No
     (tmp_path / ".env").write_text("EPHEMERAL_TUNNEL_HOST=from-env.example.com\n")
     seen = {}
 
-    def fake_flow(manifest_for, *, org, open_browser):
+    def fake_flow(manifest_for, *, org, open_browser, **_kw):
         seen["m"] = manifest_for("r")
         return dict(CONVERSION, webhook_secret="")
 

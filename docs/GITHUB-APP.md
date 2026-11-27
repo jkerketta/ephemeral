@@ -15,7 +15,7 @@ ephemeral init --webhook-host ephemeral.example.com --org acme   # organization
 ```
 
 `init` uses GitHub's [App manifest flow]: it starts a one-shot server on
-`127.0.0.1:<random port>`, opens your browser to a local page that posts
+`127.0.0.1:<random port>` (or `--port N`), opens your browser to a local page that posts
 a pre-filled manifest to GitHub, and waits up to 10 minutes for you to
 click **Create GitHub App**. GitHub redirects back to the local callback
 (the `state` parameter is checked), and the CLI exchanges the one-time
@@ -34,8 +34,10 @@ The manifest sets exactly the permissions and events in section 1 below
 (private App, `pull_request` events, webhook
 `https://<webhook-host>/webhook`). Options: `--name` (default
 `ephemeral-<hostname>`), `--url` (homepage, default
-`https://<webhook-host>`), `--no-browser` (print the local URL instead,
-e.g. over SSH with a port forward: `ssh -L <port>:127.0.0.1:<port>`).
+`https://<webhook-host>`), `--no-browser` (print the local URL instead),
+`--port N` (fixed local port, so you can forward it before starting:
+`ssh -L N:127.0.0.1:N <user>@<vm>`; `init` prints that command ready to
+copy).
 Without `--webhook-host`, `EPHEMERAL_TUNNEL_HOST` from `.env` is used.
 
 When it finishes, open the printed `.../installations/new` link, install

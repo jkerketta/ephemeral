@@ -58,7 +58,11 @@ services:
       - ephemeral-proxy
 
   ephemeral:
-    build: ./backend
+    # Published release image (W3.3); a fresh install never builds it.
+    # EPHEMERAL_VERSION defaults to this checkout's version (pinned to
+    # app.__version__ by tests/test_versioning.py). Development builds come
+    # from docker-compose.dev.yml (`ephemeral --help`, "Compose files").
+    image: ${EPHEMERAL_IMAGE:-ghcr.io/jkerketta/ephemeral-backend}:${EPHEMERAL_VERSION:-0.1.0}
     container_name: ephemeral
     restart: unless-stopped
     environment:

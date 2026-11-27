@@ -250,6 +250,8 @@ async def handle_pull_request(
 
     owner, repo = event.repository_full_name.split("/", 1)
 
+    # Early filter only: create_preview re-verifies the labeler from the
+    # issue events API before every build (W2.4, policy.build_authorization_refusal).
     if decision.check_maintainer and not await is_maintainer(
         get_github_service(), owner, repo, event.sender_login
     ):
@@ -273,6 +275,7 @@ async def handle_pull_request(
         "branch": event.branch if kind == "upsert" else None,
         "sha": event.commit_sha if kind == "upsert" else None,
         "delivery_id": delivery_id,
+        "reason": _job_reason(event.action),
     }
     if db is not None:
         await jobs.enqueue(db, **fields)
@@ -350,6 +353,7 @@ async def enqueue_installation_teardowns(
             pr_number=number,
             kind="destroy",
             delivery_id=delivery_id,
+            reason="installation",
         )
 
     logger.info(
@@ -358,6 +362,12 @@ async def enqueue_installation_teardowns(
         account_login,
     )
     return len(targets)
+
+
+def _job_reason(action: str | None) -> str | None:
+    """Map a PR action to a job reason (None when not a known reason)."""
+    action = "draft" if action == "converted_to_draft" else action
+    return action if action in jobs.REASONS else None
 
 
 async def handle_installation(

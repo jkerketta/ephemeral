@@ -158,9 +158,26 @@ class TestInternalGuard:
         resp = _client().get(path, headers={"X-Forwarded-For": "8.8.8.8, 172.18.0.2"})
         assert resp.status_code == 404
 
-    def test_private_forwarded_for_allowed(self) -> None:
+    @pytest.mark.parametrize("path", ["/ready", "/metrics"])
+    @pytest.mark.parametrize(
+        "header",
+        [
+            {"X-Forwarded-For": "10.0.0.7"},  # preview IP relayed by Traefik
+            {"x-forwarded-for": "127.0.0.1"},
+            {"X-Real-Ip": "172.20.0.3"},
+            {"Forwarded": "for=172.20.0.3"},
+            {"X-Forwarded-Host": "ephemeral.local"},
+            {"X-Forwarded-Proto": "http"},
+        ],
+    )
+    def test_any_proxied_request_is_refused(self, path: str, header: dict) -> None:
+        """A preview reaches the backend only through Traefik, which always
+        adds forwarding headers carrying a private preview address."""
+        assert _client().get(path, headers=header).status_code == 404
+
+    def test_direct_private_client_allowed(self) -> None:
         with patch.object(metrics_router, "async_session", side_effect=ConnectionError):
-            resp = _client().get("/metrics", headers={"X-Forwarded-For": "10.0.0.7"})
+            resp = _client(("127.0.0.1", 9)).get("/metrics")
         assert resp.status_code == 200
 
     def test_garbage_forwarded_for_404(self) -> None:

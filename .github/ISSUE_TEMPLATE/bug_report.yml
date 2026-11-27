@@ -1,0 +1,63 @@
+name: Bug report
+description: Something is broken or behaves differently from the docs
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Security problems do not belong here**; use
+        private vulnerability reporting (see SECURITY.md).
+        Redact tokens, private keys, webhook secrets and private hostnames
+        from anything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Ephemeral version
+      description: Output of `ephemeral --version`, or the version reported by `/health`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and distribution
+      placeholder: "Ubuntu 24.04 x86_64 (or macOS / Windows with Docker Desktop)"
+    validations:
+      required: true
+  - type: input
+    id: docker
+    attributes:
+      label: Docker and Compose versions
+      description: Output of `docker --version` and `docker compose version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: ingress
+    attributes:
+      label: Ingress mode
+      options:
+        - Cloudflare Tunnel
+        - ACME / Let's Encrypt
+        - Local
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the repo type (compose or Dockerfile) and the PR event involved.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (redacted)
+      description: "`ephemeral doctor` output and relevant `ephemeral logs` lines."
+      render: shell

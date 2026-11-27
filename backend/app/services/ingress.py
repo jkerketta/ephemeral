@@ -42,15 +42,25 @@ def preview_url(hostname: str, settings: Settings | None = None) -> str:
 
 
 def router_labels(
-    router: str, hostname: str, port: int, settings: Settings | None = None
+    router: str,
+    hostname: str,
+    port: int,
+    settings: Settings | None = None,
+    *,
+    network: str,
 ) -> dict[str, str]:
-    """Traefik labels routing ``hostname`` to ``port`` under ``router``."""
+    """Traefik labels routing ``hostname`` to ``port`` under ``router``.
+
+    ``network`` is the preview's own edge network (``<project>_default``,
+    W2.1): Traefik reaches the container there, never via the shared
+    proxy network.
+    """
     settings = settings or get_settings()
     mode = ingress_mode(settings)
     prefix = f"traefik.http.routers.{router}"
     labels = {
         "traefik.enable": "true",
-        "traefik.docker.network": "ephemeral-proxy",
+        "traefik.docker.network": network,
         f"{prefix}.rule": f"Host(`{hostname}`)",
         f"{prefix}.entrypoints": "websecure" if mode == "acme" else "web",
         f"traefik.http.services.{router}.loadbalancer.server.port": str(port),

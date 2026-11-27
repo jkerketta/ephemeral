@@ -12,7 +12,9 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.database import BASELINE_REVISION, Base, init_db
+from app.database import Base, init_db
+
+HEAD_REVISION = "0002_job_reason"
 
 PHASE1_TABLE_SQL = """
 CREATE TABLE preview_environments (
@@ -54,7 +56,7 @@ async def test_fresh_db_matches_models(tmp_path: Path) -> None:
         async with engine.connect() as conn:
             diff = await conn.run_sync(_diff)
         assert diff == []
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
     finally:
         await engine.dispose()
 
@@ -82,7 +84,7 @@ async def test_legacy_db_is_guarded_then_stamped(tmp_path: Path) -> None:
             columns, tables = await conn.run_sync(_inspect)
         assert {"stack", "image_tag", "last_push_at", "log_tail"} <= columns
         assert {"jobs", "deliveries", "alembic_version"} <= tables
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
     finally:
         await engine.dispose()
 
@@ -93,6 +95,42 @@ async def test_init_db_is_idempotent(tmp_path: Path) -> None:
     try:
         await init_db(engine)
         await init_db(engine)
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_0002_downgrade_and_upgrade_round_trip(tmp_path: Path) -> None:
+    from alembic import command as alembic_command
+    from alembic.config import Config
+
+    from app.database import _BACKEND_DIR
+
+    engine = _engine(tmp_path / "roundtrip.db")
+
+    def _cols(sync_conn):  # type: ignore[no-untyped-def]
+        return {c["name"] for c in sa_inspect(sync_conn).get_columns("jobs")}
+
+    def _run(sync_conn, action):  # type: ignore[no-untyped-def]
+        cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+        cfg.attributes["connection"] = sync_conn
+        if action == "down":
+            alembic_command.downgrade(cfg, "0001_baseline")
+        else:
+            alembic_command.upgrade(cfg, "head")
+
+    try:
+        await init_db(engine)
+        async with engine.begin() as conn:
+            assert "reason" in await conn.run_sync(_cols)
+            await conn.run_sync(_run, "down")
+        async with engine.connect() as conn:
+            assert "reason" not in await conn.run_sync(_cols)
+        async with engine.begin() as conn:
+            await conn.run_sync(_run, "up")
+        async with engine.connect() as conn:
+            assert "reason" in await conn.run_sync(_cols)
     finally:
         await engine.dispose()

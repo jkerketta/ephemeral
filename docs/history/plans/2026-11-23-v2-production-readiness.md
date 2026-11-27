@@ -1,7 +1,7 @@
 # Ephemeral V2 — Production Readiness Plan & Spec
 
 > Supersedes the remaining open items of the Phase 3/4 plans. Every finding ID
-> (S*, R*, O*) refers to [`docs/STATUS-2026-11-23.md`](../../STATUS-2026-11-23.md).
+> (S*, R*, O*) refers to [`docs/history/STATUS-2026-11-23.md`](../STATUS-2026-11-23.md).
 > Steps use checkbox syntax for tracking; each task lands as its own PR with
 > regression tests (coverage gate stays ≥ 95 %).
 

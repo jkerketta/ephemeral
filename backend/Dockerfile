@@ -89,4 +89,17 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+# Release metadata (W3.1). Declared after the pip layer so a version bump
+# does not invalidate the dependency cache. The default must equal
+# app.__version__ (tests/test_versioning.py); the release workflow passes
+# the tag's version and revision explicitly.
+ARG EPHEMERAL_VERSION=0.1.0
+ARG EPHEMERAL_REVISION=unknown
+LABEL org.opencontainers.image.title="ephemeral-backend" \
+      org.opencontainers.image.description="Ephemeral PR preview orchestrator backend" \
+      org.opencontainers.image.source="https://github.com/jkerketta/ephemeral" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${EPHEMERAL_VERSION}" \
+      org.opencontainers.image.revision="${EPHEMERAL_REVISION}"
+
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

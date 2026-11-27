@@ -1,0 +1,16 @@
+# Development override: build the backend from this checkout instead of
+# pulling the published release image.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+#
+# The CLI adds this file automatically in dev mode: EPHEMERAL_DEV=1, or a
+# checkout whose HEAD is not a release tag (`ephemeral --help`, "Compose
+# files"). Both services run the same backend image; the shared local tag
+# means one build serves both.
+services:
+  ephemeral:
+    build: ./backend
+    image: ephemeral-backend:dev
+  egress-guard:
+    build: ./backend
+    image: ephemeral-backend:dev

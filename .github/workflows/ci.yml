@@ -39,13 +39,15 @@ jobs:
       - name: bash -n
         run: for f in installer/*.sh scripts/*.sh backend/guard/*.sh; do bash -n "$f"; done
       - name: py_compile host scripts
-        run: python -m py_compile installer/ephemeral-cli.py scripts/mock-github.py
+        run: python -m py_compile installer/ephemeral-cli.py scripts/mock-github.py scripts/changelog-section.py
       - name: docker compose config
         env:
           GITHUB_WEBHOOK_SECRET: ci-placeholder
         run: |
           docker compose config -q
           docker compose --profile cloudflare config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile cloudflare config -q
           docker compose -f testapp/docker-compose.yml config -q
 
   image:

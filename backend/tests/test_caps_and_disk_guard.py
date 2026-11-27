@@ -84,7 +84,10 @@ async def _rows(sessions) -> dict[int, PreviewEnvironment]:
     return {r.pr_number: r for r in rows}
 
 
-async def _create(settings: Settings, sessions, tmp_path: Path, pr: int = 42, sha: str = SHA1):
+async def _create(
+    settings: Settings, sessions, tmp_path: Path, pr: int = 42, sha: str = SHA1,
+    **kwargs: Any,
+):
     service = GitHubService(settings)
     service.notifier = AsyncMock()
     async with sessions() as db:
@@ -93,7 +96,7 @@ async def _create(settings: Settings, sessions, tmp_path: Path, pr: int = 42, sh
         # Real cap query against the test DB.
         del docker.count_active_previews
         result = await service.create_preview(
-            "owner", "repo", pr, "main", sha, docker_service=docker
+            "owner", "repo", pr, "main", sha, docker_service=docker, **kwargs
         )
     return result, service, docker
 

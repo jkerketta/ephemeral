@@ -15,6 +15,10 @@ if [[ ! -r "${SOURCE}" ]]; then
   echo "error: ${SOURCE} is not readable" >&2
   exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 not found; the CLI is a Python 3 script (sudo apt-get install -y python3)" >&2
+  exit 1
+fi
 
 link_into() {
   local target_dir="$1"
@@ -42,4 +46,4 @@ else
   esac
 fi
 
-echo "Run 'ephemeral --help' to get started."
+echo "Linked $(python3 "${SOURCE}" --version). Run 'ephemeral --help' to get started."

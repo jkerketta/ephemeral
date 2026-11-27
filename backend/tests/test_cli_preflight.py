@@ -443,7 +443,9 @@ class TestDescribeBackendSource:
     def test_start_reports_source(self, cli, monkeypatch, capsys) -> None:
         cli.ENV_FILE.write_text("GITHUB_WEBHOOK_SECRET=x\n")
         monkeypatch.setattr(cli, "require_docker_running", lambda: None)
-        monkeypatch.setattr(cli, "run_compose", lambda *a, **k: None)
+        monkeypatch.setattr(
+            cli, "run_compose", lambda *a, **k: subprocess.CompletedProcess(a, 0)
+        )
         monkeypatch.setattr(cli, "wait_for_health", lambda _t: True)
         cli.cmd_start(argparse.Namespace(build=False))
         assert "Backend image:" in capsys.readouterr().out

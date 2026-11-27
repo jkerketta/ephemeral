@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Ephemeral CLI.
 
-Manage the self-hosted Ephemeral stack (backend, database, Traefik) with
+Manage the self-hosted Ephemeral stack (backend, egress guard, database,
+Traefik) with
 docker compose and inspect the preview environments it orchestrates.
 
 Usage:
-    ephemeral init [--org ORG]   Create the GitHub App (manifest flow) and write .env.
-    ephemeral start [--build]    Start the Ephemeral stack and wait until healthy.
+    ephemeral init [--org ORG] [--port N]  Create the GitHub App (manifest
+                                 flow) and write .env.
+    ephemeral start [--build]    Pull (release) or build (dev) the images, start
+                                 the stack and wait until healthy.
     ephemeral stop [--purge]     Stop the stack (volumes are preserved); --purge
                                  also removes the egress guard's firewall rules.
     ephemeral status             Show container states, health, and preview count.
@@ -30,6 +33,7 @@ also printed at the end of `ephemeral --help`.
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import hmac
 import html
@@ -86,6 +90,11 @@ Compose files:
     unset: dev mode exactly when HEAD is not a release tag (vX.Y.Z[-pre]);
            a directory that is not a git checkout uses release mode.
   Dev mode also needs docker-compose.dev.yml to exist.
+
+  'ephemeral start' pulls every image first in release mode, so a local tag
+  never shadows the registry image (a failed pull only continues, with a
+  warning, when every image is already on the host); in dev mode it
+  builds the backend instead.
 """
 ENV_FILE = REPO_DIR / ".env"
 HEALTH_TIMEOUT_SECONDS = 90
@@ -433,19 +442,68 @@ def require_ingress_config() -> None:
         )
 
 
+def stack_images() -> list[str]:
+    """Image references the stack's compose files resolve to ([] on error)."""
+    code, out = capture(
+        "docker", "compose", *compose_file_args(), *compose_profile_args(),
+        "config", "--images",
+    )
+    if code != 0:
+        return []
+    return sorted({line.strip() for line in out.splitlines() if line.strip()})
+
+
+def missing_local_images(images: list[str]) -> list[str]:
+    return [ref for ref in images if capture("docker", "image", "inspect", ref)[0] != 0]
+
+
+def pull_release_images() -> None:
+    """Release mode: refresh every image from its registry before ``up``.
+
+    A tag planted locally (``docker tag evil ghcr.io/...:0.1.0``) would
+    otherwise be used as is, because ``up`` only pulls missing images.
+    A failed pull is fatal unless every image is already present, in
+    which case the local copies are used with a warning.
+    """
+    info("Pulling the release images (a local tag never shadows the registry)...")
+    result = run_compose(*compose_profile_args(), "pull", "--ignore-buildable", check=False)
+    if result.returncode == 0:
+        return
+    images = stack_images()
+    missing = missing_local_images(images) if images else ["(could not list the images)"]
+    if not missing:
+        warn(
+            "Could not pull the images from their registries; starting with the "
+            "copies already on this host, which were NOT re-checked against the "
+            "registry.\n  Fix: check network/registry access, then re-run 'ephemeral start'."
+        )
+        return
+    fail(
+        "Pulling the release images failed and these are not on this host: "
+        f"{', '.join(missing)}.\n  Fix: check network access to the registries "
+        "(and that the GHCR package is public), then re-run 'ephemeral start'. "
+        "To run a locally built backend instead, use dev mode (EPHEMERAL_DEV=1)."
+    )
+
+
 def cmd_start(args: argparse.Namespace) -> None:
     require_docker_running()
     require_webhook_secret()
     require_ingress_config()
     mode = ingress_mode()
-    services = "traefik, ephemeral, db"
+    services = "traefik, ephemeral, egress-guard, db"
     if mode == "cloudflare-tunnel":
         services += ", cloudflared"
     describe_backend_source()
-    info(f"Starting the Ephemeral stack ({services}; ingress={mode})...")
     up_args = ["up", "-d"]
-    if getattr(args, "build", False):
+    if dev_mode()[0]:
+        # Dev mode builds the backend from this checkout instead of pulling.
         up_args.append("--build")
+    else:
+        pull_release_images()
+        if getattr(args, "build", False):
+            up_args.append("--build")
+    info(f"Starting the Ephemeral stack ({services}; ingress={mode})...")
     run_compose(*compose_profile_args(), *up_args)
     if wait_for_health(HEALTH_TIMEOUT_SECONDS):
         ok(f"Ephemeral is up and healthy (http://{traefik_domain()}).")
@@ -570,7 +628,7 @@ def cmd_logs(args: argparse.Namespace) -> None:
         run_preview_logs(project)
         return
     service = args.service
-    known = {"traefik", "ephemeral", "db", "cloudflared"}
+    known = {"traefik", "ephemeral", GUARD_SERVICE, "db", "cloudflared"}
     if service is not None and service not in known:
         warn(f"'{service}' is not a known service ({', '.join(sorted(known))}); passing it to compose anyway.")
     args_list = ["logs", "--follow", "--tail=100"]
@@ -1462,7 +1520,20 @@ def resolve_webhook_host(cli_value: str | None) -> str:
     return host
 
 
+def ssh_forward_hint(port: int) -> str:
+    """Ready-to-copy ``ssh -L`` command for running init on a headless VM."""
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no passwd entry, odd environments
+        user = "user"
+    host = socket.gethostname() or "host"
+    return f"ssh -L {port}:127.0.0.1:{port} {user}@{host}"
+
+
 def cmd_init(args: argparse.Namespace) -> None:
+    port = getattr(args, "port", None) or 0
+    if not 0 <= port <= 65535:
+        fail(f"--port must be between 1 and 65535, not {port}.")
     webhook_host = resolve_webhook_host(args.webhook_host)
     name = args.name or default_app_name()
     if read_env_file().get("GITHUB_APP_ID", "").strip():
@@ -1473,11 +1544,23 @@ def cmd_init(args: argparse.Namespace) -> None:
             name=name, webhook_host=webhook_host, redirect_url=redirect_url, url=args.url
         )
 
+    def on_ready(local_url: str) -> None:
+        bound = urllib.parse.urlsplit(local_url).port or port
+        print(
+            "  On a headless VM, forward the port from your laptop first, then "
+            "open the URL there:\n"
+            f"    {ssh_forward_hint(bound)}"
+        )
+        if not port:
+            print(f"  (pass --port {bound} to keep the same port next time)")
+
     try:
         conversion = run_manifest_flow(
             manifest_for,
             org=args.org,
             open_browser=None if args.no_browser else webbrowser.open,
+            port=port,
+            on_ready=on_ready,
         )
     except (TimeoutError, RuntimeError, OSError) as exc:
         fail(f"GitHub App setup did not complete: {exc}")
@@ -1521,8 +1604,9 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument(
         "--build",
         action="store_true",
-        help="Rebuild images before starting (docker compose up -d --build; "
-        "only dev mode builds the backend, see 'Compose files' below)",
+        help="Rebuild buildable images before starting. Release mode always "
+        "pulls the images first; dev mode always builds the backend "
+        "(see 'Compose files' below)",
     )
     start_parser.set_defaults(func=cmd_start)
 
@@ -1538,7 +1622,10 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.set_defaults(func=cmd_status)
 
     logs_parser = subparsers.add_parser("logs", help="Follow compose logs, optionally for one service")
-    logs_parser.add_argument("service", nargs="?", default=None, help="traefik | ephemeral | db | cloudflared")
+    logs_parser.add_argument(
+        "service", nargs="?", default=None,
+        help="traefik | ephemeral | egress-guard | db | cloudflared",
+    )
     logs_parser.add_argument(
         "--preview",
         nargs=2,
@@ -1633,6 +1720,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init_parser.add_argument(
         "--url", default=None, help="App homepage URL (default https://<webhook-host>)"
+    )
+    init_parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Local port for the setup page (default: a random free port); "
+        "pick one to forward it with 'ssh -L N:127.0.0.1:N' on a headless VM",
     )
     init_parser.add_argument(
         "--no-browser",

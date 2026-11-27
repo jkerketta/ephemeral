@@ -47,7 +47,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
 `docker-compose.dev.yml` builds `./backend` locally rather than pulling the
-release image from GHCR.
+release image from GHCR. Cutting a release: [`docs/RELEASING.md`](docs/RELEASING.md).
 
 If you change the database schema, add an Alembic revision (see
 `backend/migrations/README.md`) together with the model change.

@@ -42,9 +42,14 @@ host filesystem or start a privileged container. Consequently:
 - Keep the backend's own attack surface small. Its only public routes are
   `/webhook` and `/health`, reached through Traefik:
   - every webhook must carry a valid `X-Hub-Signature-256`; a blank
-    `GITHUB_WEBHOOK_SECRET` fails closed (`/webhook` answers 503, and the
-    installer and `ephemeral start` refuse to run);
-  - bodies are capped at 1 MiB, and a replayed delivery ID is refused (409);
+    `GITHUB_WEBHOOK_SECRET` fails closed (`/webhook` answers 503, and
+    `ephemeral start` refuses to run; the installer accepts a blank secret
+    only while no GitHub App is configured, because `ephemeral init` then
+    creates both);
+  - bodies are capped at 1 MiB; `X-GitHub-Delivery` is required (400
+    without it), and a replayed delivery ID or a replayed signed body
+    under a new ID is refused (409). GitHub signs no timestamp, so replay
+    protection lasts as long as the 24 h delivery retention;
   - `/ready` and `/metrics` are internal-only (see
     [Backend endpoints](#backend-endpoints)).
 - Anyone who compromises the backend owns the host. That is outside what
@@ -204,11 +209,18 @@ preview containers and image builds from reaching your network.
   168.63.129.16 (Azure WireServer). Rules match the conntrack **original**
   destination, so a hairpin to the host's public IP that Docker rewrites to
   Traefik is judged by the public IP and allowed. Traffic within one preview
-  network (the web service talking to its own database) is not affected.
+  network (the web service talking to its own database) is not affected:
+  only bridged frames within one guarded bridge are exempt, so routed
+  traffic from one preview network to another is dropped too (falling
+  back to an interface-pair exemption, logged, where the iptables
+  `physdev` match is unavailable). Packets conntrack marks INVALID are
+  dropped to the blocked ranges and to the host.
 - **Connections to the host itself** (`INPUT`) are dropped, whatever address
   is used.
 - **Exceptions:** DNS (TCP and UDP port 53) is allowed by default
-  (`EPHEMERAL_GUARD_ALLOW_DNS`); `EPHEMERAL_GUARD_ALLOW_CIDRS` allows chosen
+  (`EPHEMERAL_GUARD_ALLOW_DNS`), to any address unless
+  `EPHEMERAL_GUARD_DNS_SERVERS` lists the resolvers (an open port 53 lets
+  PR code reach LAN hosts that listen on it); `EPHEMERAL_GUARD_ALLOW_CIDRS` allows chosen
   forwarded destinations, never the host; `EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS`
   allows chosen host ports. With Docker's default userland proxy, a preview
   that calls the host's public IP goes through `INPUT` and is dropped unless

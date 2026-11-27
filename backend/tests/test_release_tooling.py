@@ -131,15 +131,76 @@ class TestReleaseWorkflow:
         assert release["jobs"]["release"]["permissions"] == {
             "contents": "write",
             "packages": "write",
+            "id-token": "write",  # keyless signing, this job only
         }
         assert release["concurrency"]["cancel-in-progress"] is False
         assert "github.ref" in release["concurrency"]["group"]
 
-    def test_actions_pinned_to_major_versions(self, release) -> None:
-        uses = [s["uses"] for s in _steps(release) if "uses" in s]
-        assert uses
-        for ref in uses:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@v\d+", ref), ref
+    def test_publish_job_runs_in_the_release_environment(self, release) -> None:
+        assert release["jobs"]["release"]["environment"] == "release"
+
+    def test_image_is_signed_and_verified_by_digest(self, release) -> None:
+        steps = _steps(release)
+        names = [s.get("name") or s.get("uses", "") for s in steps]
+        build = next(i for i, s in enumerate(steps) if s.get("id") == "build")
+        installer = next(i for i, n in enumerate(names) if n.startswith("sigstore/cosign-installer@"))
+        sign = names.index("Sign the image (keyless)")
+        verify = names.index("Verify the signature")
+        logout = names.index("Check anonymous pull")
+        assert build < installer < sign < verify < logout  # sign while logged in
+        sign_step, verify_step = steps[sign], steps[verify]
+        assert 'cosign sign --yes "${IMAGE}@${DIGEST}"' in sign_step["run"]
+        assert sign_step["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+        assert "https://github.com/${WORKFLOW_REF}" in verify_step["run"]
+        assert verify_step["env"]["WORKFLOW_REF"] == "${{ github.workflow_ref }}"
+        assert "token.actions.githubusercontent.com" in verify_step["run"]
+
+    def test_release_notes_carry_digest_and_verify_command(self, release) -> None:
+        step = next(s for s in _steps(release) if s.get("name") == "Create GitHub Release")
+        assert step["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+        run = step["run"]
+        assert "Digest: \\`${DIGEST}\\`" in run
+        assert 'echo "cosign verify ${IMAGE}@${DIGEST}' in run
+        assert "--certificate-identity https://github.com/${WORKFLOW_REF}" in run
+        assert "--certificate-oidc-issuer https://token.actions.githubusercontent.com" in run
+
+
+_USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?P<rest>.*)$")
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
+def test_actions_pinned_to_commit_shas(workflow: str) -> None:
+    """M1: every action is pinned to a full commit SHA with a version comment
+    (tags are mutable; Dependabot keeps SHA pins and comments up to date)."""
+    lines = [m for line in (WORKFLOWS / workflow).read_text().splitlines() if (m := _USES.match(line))]
+    assert lines
+    for match in lines:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", match["ref"]), match.group(0)
+        assert re.fullmatch(r"\s+# v\d+\.\d+\.\d+", match["rest"]), match.group(0)
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
+def test_no_expressions_inside_run_blocks(workflow: str) -> None:
+    """Template injection: ${{ }} values reach run: scripts only via env."""
+    doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
+    for job in doc["jobs"].values():
+        for step in job["steps"]:
+            assert "${{" not in step.get("run", ""), step.get("name")
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
+def test_checkouts_do_not_persist_credentials(workflow: str) -> None:
+    doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
+    for job in doc["jobs"].values():
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"]["persist-credentials"] is False
+
+
+def test_ci_is_read_only() -> None:
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+    assert ci["permissions"] == {"contents": "read"}
+    assert all("permissions" not in job for job in ci["jobs"].values())
 
     def test_build_push_contract(self, release) -> None:
         _step(release, "docker/setup-buildx-action@")

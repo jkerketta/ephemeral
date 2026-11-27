@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
 from collections.abc import AsyncIterator
 
 import pytest
@@ -34,6 +35,7 @@ def _signed_headers(payload: bytes) -> dict[str, str]:
     return {
         "X-GitHub-Event": "pull_request",
         "X-Hub-Signature-256": f"sha256={sig}",
+        "X-GitHub-Delivery": str(uuid.uuid4()),
         "Content-Type": "application/json",
     }
 

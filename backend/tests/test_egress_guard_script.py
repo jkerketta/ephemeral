@@ -74,6 +74,11 @@ def target_ok(spec):
         if target not in ("RETURN", "DROP", "ACCEPT") and target not in chains:
             err("target %s does not exist" % target, 2)
 
+if "-h" in rest:
+    # Extension help (`-m physdev -h`): the guard's physdev probe.
+    if "physdev" in rest and os.environ.get("STUB_NO_PHYSDEV"):
+        err("Couldn't load match `physdev'", 2)
+    sys.exit(0)
 op, rest = rest[0], rest[1:]
 chain = rest[0] if rest else None
 spec_words = rest[1:]
@@ -146,37 +151,55 @@ DEFAULT_BLOCK = [
 ]
 
 
-def v4_forward(iface: str, allow=(), dns=True, block=DEFAULT_BLOCK) -> list[str]:
-    rules = [f"-i {iface} -o {iface} -j RETURN"]
-    rules += [f"-i {iface} -m conntrack --ctstate NEW --ctorigdst {c} -j RETURN" for c in allow]
-    if dns:
-        rules += [
+def dns_rules(iface: str, family: int = 4, servers=()) -> list[str]:
+    if not servers:
+        return [
             f"-i {iface} -p udp -m udp --dport 53 -j RETURN",
             f"-i {iface} -p tcp -m tcp --dport 53 -j RETURN",
         ]
+    rules = []
+    for server in servers:
+        if (":" in server) != (family == 6):
+            continue
+        dst = f"{server}/{128 if family == 6 else 32}"
+        rules += [
+            f"-d {dst} -i {iface} -p udp -m udp --dport 53 -j RETURN",
+            f"-d {dst} -i {iface} -p tcp -m tcp --dport 53 -j RETURN",
+        ]
+    return rules
+
+
+def intra(iface: str, bridged: bool) -> str:
+    if bridged:
+        return f"-i {iface} -m physdev --physdev-is-bridged -j RETURN"
+    return f"-i {iface} -o {iface} -j RETURN"
+
+
+def v4_forward(
+    iface: str, allow=(), dns=True, block=DEFAULT_BLOCK, bridged=True, servers=()
+) -> list[str]:
+    rules = [intra(iface, bridged)]
+    rules += [f"-d {c} -i {iface} -m conntrack --ctstate INVALID -j DROP" for c in block]
+    rules += [f"-i {iface} -m conntrack --ctstate NEW --ctorigdst {c} -j RETURN" for c in allow]
+    if dns:
+        rules += dns_rules(iface, 4, servers)
     rules += [f"-i {iface} -m conntrack --ctstate NEW --ctorigdst {c} -j DROP" for c in block]
     return rules
 
 
-def input_rules(iface: str, dns=True, ports=()) -> list[str]:
-    rules = []
+def input_rules(iface: str, dns=True, ports=(), family=4, servers=()) -> list[str]:
+    rules = [f"-i {iface} -m conntrack --ctstate INVALID -j DROP"]
     if dns:
-        rules += [
-            f"-i {iface} -p udp -m udp --dport 53 -j RETURN",
-            f"-i {iface} -p tcp -m tcp --dport 53 -j RETURN",
-        ]
+        rules += dns_rules(iface, family, servers)
     rules += [f"-i {iface} -p tcp -m tcp --dport {p} -j RETURN" for p in ports]
     rules.append(f"-i {iface} -m conntrack --ctstate NEW -j DROP")
     return rules
 
 
-def v6_forward(iface: str, dns=True) -> list[str]:
-    rules = [f"-i {iface} -o {iface} -j RETURN"]
+def v6_forward(iface: str, dns=True, bridged=True, servers=()) -> list[str]:
+    rules = [intra(iface, bridged), f"-i {iface} -m conntrack --ctstate INVALID -j DROP"]
     if dns:
-        rules += [
-            f"-i {iface} -p udp -m udp --dport 53 -j RETURN",
-            f"-i {iface} -p tcp -m tcp --dport 53 -j RETURN",
-        ]
+        rules += dns_rules(iface, 6, servers)
     rules.append(f"-i {iface} -m conntrack --ctstate NEW -j DROP")
     return rules
 
@@ -264,23 +287,93 @@ def test_install_never_touches_the_filter_table(guard: Guard) -> None:
 def test_install_builds_ipv6_rules_when_available(guard: Guard) -> None:
     assert guard.run("install").returncode == 0
     assert guard.rules("EPHEMERAL-FWD", "ip6tables") == v6_forward("eph+") + v6_forward("docker0")
-    assert guard.rules("EPHEMERAL-IN", "ip6tables") == input_rules("eph+") + input_rules("docker0")
+    assert guard.rules("EPHEMERAL-IN", "ip6tables") == input_rules("eph+", family=6) + input_rules(
+        "docker0", family=6
+    )
     assert guard.rules("FORWARD", "ip6tables") == ["-j EPHEMERAL-FWD"]
     assert guard.rules("INPUT", "ip6tables") == ["-j EPHEMERAL-IN"]
 
 
-def test_drops_only_new_connections_by_original_destination(guard: Guard) -> None:
+def test_drops_only_new_or_invalid_packets(guard: Guard) -> None:
     guard.run("install")
     for rule in guard.rules("EPHEMERAL-FWD") + guard.rules("EPHEMERAL-IN"):
         if rule.endswith("-j DROP"):
-            assert "--ctstate NEW" in rule
+            assert "--ctstate NEW" in rule or "--ctstate INVALID" in rule
     drops = [r for r in guard.rules("EPHEMERAL-FWD") if r.endswith("DROP")]
-    assert all("--ctorigdst" in r for r in drops)
-    # Intra-network first, then exceptions, then drops.
+    # NEW is judged by the conntrack original destination; INVALID packets
+    # have no conntrack entry, so they are matched by their destination.
+    assert all("--ctorigdst" in r for r in drops if "NEW" in r)
+    assert all(r.startswith("-d ") for r in drops if "INVALID" in r)
+    # Bridged exemption first, then INVALID drops, exceptions, NEW drops.
     fwd = guard.rules("EPHEMERAL-FWD")
-    assert fwd.index("-i eph+ -o eph+ -j RETURN") < fwd.index(
-        "-i eph+ -m conntrack --ctstate NEW --ctorigdst 10.0.0.0/8 -j DROP"
+    order = [
+        "-i eph+ -m physdev --physdev-is-bridged -j RETURN",
+        "-d 10.0.0.0/8 -i eph+ -m conntrack --ctstate INVALID -j DROP",
+        "-i eph+ -p udp -m udp --dport 53 -j RETURN",
+        "-i eph+ -m conntrack --ctstate NEW --ctorigdst 10.0.0.0/8 -j DROP",
+    ]
+    assert [fwd.index(rule) for rule in order] == sorted(fwd.index(rule) for rule in order)
+
+
+def test_routed_traffic_between_guarded_networks_is_not_exempt(guard: Guard) -> None:
+    """L1 / W2.1 defense in depth: only bridged (same-bridge) frames are
+    returned; eph-a -> eph-b is routed and must reach the drops."""
+    guard.run("install")
+    for family in ("iptables", "ip6tables"):
+        fwd = guard.rules("EPHEMERAL-FWD", family)
+        assert not any(" -o " in rule for rule in fwd)
+        returns = [r for r in fwd if r.endswith("RETURN") and "--dport" not in r]
+        assert returns == [
+            "-i eph+ -m physdev --physdev-is-bridged -j RETURN",
+            "-i docker0 -m physdev --physdev-is-bridged -j RETURN",
+        ]
+
+
+def test_invalid_packets_to_the_host_are_dropped_first(guard: Guard) -> None:
+    guard.run("install")
+    for family in ("iptables", "ip6tables"):
+        rules = guard.rules("EPHEMERAL-IN", family)
+        assert rules[0] == "-i eph+ -m conntrack --ctstate INVALID -j DROP"
+        assert "-i docker0 -m conntrack --ctstate INVALID -j DROP" in rules
+
+
+def test_physdev_unavailable_falls_back_with_a_log_line(guard: Guard) -> None:
+    env = {"STUB_NO_PHYSDEV": "1"}
+    result = guard.run("install", **env)
+    assert result.returncode == 0, result.stderr
+    assert "physdev match is unavailable" in result.stderr
+    assert guard.rules("EPHEMERAL-FWD") == v4_forward("eph+", bridged=False) + v4_forward(
+        "docker0", bridged=False
     )
+    assert guard.rules("EPHEMERAL-FWD", "ip6tables") == v6_forward(
+        "eph+", bridged=False
+    ) + v6_forward("docker0", bridged=False)
+    assert guard.run("check", **env).returncode == 0
+    check = guard.run("check", **env)
+    assert "physdev" not in check.stderr  # the healthcheck stays quiet
+    # Once physdev is available again, the stricter rule replaces the fallback.
+    assert guard.run("check").returncode == 1
+    assert guard.run("install").returncode == 0
+    assert guard.rules("EPHEMERAL-FWD") == v4_forward("eph+") + v4_forward("docker0")
+
+
+def test_physdev_fallback_is_logged_once_by_the_run_loop(guard: Guard) -> None:
+    proc = subprocess.Popen(
+        [BASH, str(SCRIPT), "run"],
+        env={**guard.env, "EPHEMERAL_GUARD_INTERVAL": "1", "STUB_NO_PHYSDEV": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        time.sleep(3.5)  # several install passes
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert stderr.count("IPv4: the iptables physdev match is unavailable") == 1
 
 
 def test_jump_is_inserted_above_existing_rules(guard: Guard) -> None:
@@ -437,8 +530,50 @@ def test_env_overrides(guard: Guard) -> None:
     )
     assert guard.rules("EPHEMERAL-IN") == input_rules("br-test", dns=False, ports=["80", "443"])
     assert guard.rules("EPHEMERAL-FWD", "ip6tables") == v6_forward("br-test", dns=False)
+    assert guard.rules("EPHEMERAL-IN", "ip6tables") == input_rules(
+        "br-test", dns=False, ports=["80", "443"], family=6
+    )
     assert guard.run("check", **env).returncode == 0
     assert guard.run("check").returncode == 1  # defaults differ
+
+
+def test_dns_servers_restrict_port_53(guard: Guard) -> None:
+    servers = ["192.168.1.53", "fd00::53"]
+    env = {"EPHEMERAL_GUARD_DNS_SERVERS": " 192.168.1.53  FD00::53 "}
+    assert guard.run("install", **env).returncode == 0
+    assert guard.rules("EPHEMERAL-FWD") == v4_forward("eph+", servers=servers) + v4_forward(
+        "docker0", servers=servers
+    )
+    assert guard.rules("EPHEMERAL-IN") == input_rules("eph+", servers=servers) + input_rules(
+        "docker0", servers=servers
+    )
+    v6 = guard.rules("EPHEMERAL-FWD", "ip6tables")
+    assert v6 == v6_forward("eph+", servers=servers) + v6_forward("docker0", servers=servers)
+    assert "-d fd00::53/128 -i eph+ -p udp -m udp --dport 53 -j RETURN" in v6
+    everything = guard.rules("EPHEMERAL-FWD") + guard.rules("EPHEMERAL-IN") + v6
+    assert not any("--dport 53" in r and not r.startswith("-d ") for r in everything)
+    assert guard.run("check", **env).returncode == 0
+    assert guard.run("check").returncode == 1  # empty list = port 53 anywhere
+    # A v4-only list leaves IPv6 without any DNS exception.
+    assert guard.run("install", EPHEMERAL_GUARD_DNS_SERVERS="10.0.0.2").returncode == 0
+    assert not any("--dport 53" in r for r in guard.rules("EPHEMERAL-FWD", "ip6tables"))
+
+
+def test_dns_servers_are_ignored_when_dns_is_off(guard: Guard) -> None:
+    env = {"EPHEMERAL_GUARD_DNS_SERVERS": "10.0.0.2", "EPHEMERAL_GUARD_ALLOW_DNS": "false"}
+    assert guard.run("install", **env).returncode == 0
+    assert not any("--dport 53" in r for r in guard.rules("EPHEMERAL-FWD"))
+
+
+def test_build_bridge_is_covered_by_the_default_pattern(guard: Guard) -> None:
+    """ephbuild0 (the guarded build network) matches eph+; an explicit
+    non-hex bridge name is a valid interface too."""
+    guard.run("install")
+    assert guard.rules("EPHEMERAL-FWD")[0].startswith("-i eph+ ")
+    env = {"EPHEMERAL_GUARD_INTERFACES": "ephbuild0 eph-custom docker0"}
+    assert guard.run("install", **env).returncode == 0
+    fwd = guard.rules("EPHEMERAL-FWD")
+    assert fwd == v4_forward("ephbuild0") + v4_forward("eph-custom") + v4_forward("docker0")
 
 
 def test_binary_override(guard: Guard, tmp_path: Path) -> None:
@@ -472,6 +607,10 @@ def test_missing_ip6tables_is_skipped_with_a_log_line(guard: Guard) -> None:
         ("EPHEMERAL_GUARD_BLOCK_CIDRS", "300.0.0.0/8"),
         ("EPHEMERAL_GUARD_ALLOW_CIDRS", "example.com"),
         ("EPHEMERAL_GUARD_ALLOW_DNS", "maybe"),
+        ("EPHEMERAL_GUARD_DNS_SERVERS", "10.0.0.2/32"),
+        ("EPHEMERAL_GUARD_DNS_SERVERS", "dns.example.com"),
+        ("EPHEMERAL_GUARD_DNS_SERVERS", "10.0.0.300"),
+        ("EPHEMERAL_GUARD_DNS_SERVERS", "fd00:zz::1"),
         ("EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS", "70000"),
         ("EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS", "0"),
         ("EPHEMERAL_GUARD_INTERVAL", "0"),
@@ -584,6 +723,7 @@ def test_compose_egress_guard_service(compose: dict) -> None:
         "EPHEMERAL_GUARD_BLOCK_CIDRS",
         "EPHEMERAL_GUARD_ALLOW_CIDRS",
         "EPHEMERAL_GUARD_ALLOW_DNS",
+        "EPHEMERAL_GUARD_DNS_SERVERS",
         "EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS",
         "EPHEMERAL_GUARD_INTERVAL",
     ):

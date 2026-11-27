@@ -371,14 +371,21 @@ fi
 if [[ -z "${KEY_PATH}" ]]; then
   warn "GITHUB_APP_PRIVATE_KEY_PATH is not set; set it later in ${ENV_FILE}."
 fi
-if [[ -z "${WEBHOOK_SECRET}" ]]; then
-  # Fail closed: without this secret anyone who finds the tunnel URL can
-  # forge signed webhooks and make Ephemeral build and run attacker-chosen
-  # code on the host. The backend also refuses every delivery until it is
-  # configured, so completing the install would buy nothing.
-  die "GITHUB_WEBHOOK_SECRET is not set; refusing to complete the install.
-  Fix: edit ${ENV_FILE} and set GITHUB_WEBHOOK_SECRET=<a long random string>
-       (e.g. \$(openssl rand -hex 32)), then re-run this installer."
+INIT_PENDING=false
+if [[ -z "${WEBHOOK_SECRET}" && -z "${APP_ID}" ]]; then
+  # No GitHub App yet: the intended next step is `ephemeral init`, which
+  # creates the App and writes GITHUB_WEBHOOK_SECRET. Nothing runs until
+  # then: `ephemeral start` refuses a blank secret and /webhook answers 503.
+  INIT_PENDING=true
+  warn "GITHUB_WEBHOOK_SECRET is not set yet; run 'ephemeral init' next (it creates the GitHub App and the secret). 'ephemeral start' refuses to run until then."
+elif [[ -z "${WEBHOOK_SECRET}" ]]; then
+  # Fail closed: an App is configured by hand but has no secret, so anyone
+  # who finds the tunnel URL could forge signed webhooks and make Ephemeral
+  # build and run attacker-chosen code on the host.
+  die "GITHUB_WEBHOOK_SECRET is not set but GITHUB_APP_ID is; refusing to complete the install.
+  Fix: edit ${ENV_FILE} and set GITHUB_WEBHOOK_SECRET=<the App's webhook secret>
+       (e.g. \$(openssl rand -hex 32), also entered in the App settings), then
+       re-run this installer, or run 'ephemeral init' to create a new App."
 fi
 
 umask 077
@@ -453,15 +460,25 @@ case "${INGRESS}" in
        expose port 80 with any tunnel and set EPHEMERAL_TUNNEL_HOST (docs/INGRESS.md)." ;;
 esac
 
+if [[ "${INIT_PENDING}" == true ]]; then
+  APP_STEP="Create and install the GitHub App (required: it also writes
+       GITHUB_WEBHOOK_SECRET, without which 'ephemeral start' refuses to run):"
+else
+  APP_STEP="Create and install the GitHub App, either automatically:"
+fi
+
 cat <<EOF
 
   Ephemeral is installed (ingress: ${INGRESS}).
 
   Next steps:
 
-    1. Create and install the GitHub App, either automatically:
+    1. ${APP_STEP}
 
          ephemeral init --webhook-host ${WEBHOOK_HOST:-<webhook-host>}
+
+       (on a headless VM add --port 8765 and forward it first:
+        ssh -L 8765:127.0.0.1:8765 <you>@<this-host>)
 
        or by hand: docs/GITHUB-APP.md
 
@@ -475,6 +492,6 @@ cat <<EOF
 
          https://${WEBHOOK_HOST:-<webhook-host>}/webhook
 
-  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|db|cloudflared] · ephemeral doctor · ephemeral update · ephemeral stop
+  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|egress-guard|db|cloudflared] · ephemeral doctor · ephemeral update · ephemeral stop
 
 EOF

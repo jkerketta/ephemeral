@@ -45,17 +45,17 @@ out of date. Edit the descriptions in that script, not here.
 |---|---|---|---|
 | `APP_HOST` | `0.0.0.0` | override only | Bind address of the backend process. The image's `CMD` starts uvicorn on `0.0.0.0` regardless. |
 | `APP_PORT` | `8000` | override only | Port of the backend process. The image's `CMD` starts uvicorn on `8000` regardless. |
-| `DEBUG` | `false` | override only | Developer conveniences (SQL echo, API docs). Keep off in production. |
-| `LOG_LEVEL` | `INFO` | override only | Log level of the `app` loggers: `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
-| `LOG_FORMAT` | `text` | override only | `text`, or `json` for one JSON object per line. |
-| `EPHEMERAL_IMAGE_RETENTION_DAYS` (also `IMAGE_RETENTION_DAYS`) | `3` | override only | Preview images older than this many days are pruned at startup and by the reconciler. |
+| `DEBUG` | `false` | `.env` | Developer conveniences (SQL echo, API docs). Keep off in production. |
+| `LOG_LEVEL` | `INFO` | `.env` | Log level of the `app` loggers: `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
+| `LOG_FORMAT` | `text` | `.env` | `text`, or `json` for one JSON object per line. |
+| `EPHEMERAL_IMAGE_RETENTION_DAYS` (also `IMAGE_RETENTION_DAYS`) | `3` | `.env` | Preview images older than this many days are pruned at startup and by the reconciler. |
 | `DATABASE_URL` | `postgresql+asyncpg://ephemeral:ephemeral@db:5432/ephemeral` | fixed by compose | Async SQLAlchemy URL of the state database. Compose builds it from `POSTGRES_PASSWORD`. |
 | `GITHUB_APP_ID` | (empty) | `.env` | Numeric GitHub App ID, used to mint the App JWT. Written by `ephemeral init`. |
 | `GITHUB_APP_CLIENT_ID` | (empty) | `.env` | GitHub App client ID. Informational; the webhook flow does not need it. |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | `/app/secrets/github-app.pem` | fixed by compose | Path of the App private key **inside the container**. Compose mounts the host file named by the host-side `GITHUB_APP_PRIVATE_KEY_PATH` here. |
 | `GITHUB_WEBHOOK_SECRET` | (empty) | `.env` | HMAC secret for `X-Hub-Signature-256`. Blank fails closed: `/webhook` answers 503 and the CLI refuses to start. |
 | `GITHUB_API_BASE_URL` | `https://api.github.com` | `.env` | GitHub REST API root. Change it only for GitHub Enterprise Server or a mock. |
-| `GITHUB_GIT_BASE_URL` | `https://github.com` | override only | Git transport base for PR fetches (`<base>/<owner>/<repo>`). Tests point it at local repos. |
+| `GITHUB_GIT_BASE_URL` | `https://github.com` | `.env` | Git transport base for PR fetches (`<base>/<owner>/<repo>`). Tests point it at local repos. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | `.env` | Docker daemon the backend drives. Point it at a socket proxy or a remote daemon if you use one. |
 | `TRAEFIK_DOMAIN` | `ephemeral.local` | `.env` | Base domain of preview hostnames (`pr-<n>-<scope>.<domain>`) and the backend's own router host. |
 | `DEFAULT_PORT` | `3000` | `.env` | Port Traefik routes to when the web service has no `ephemeral.port` label and no `expose`. Also the `PORT` given to Dockerfile-only repos. |
@@ -73,26 +73,26 @@ out of date. Edit the descriptions in that script, not here.
 | `EPHEMERAL_PREVIEW_CPUS` (also `PREVIEW_CPUS`) | `0.5` | `.env` | CPU limit per preview container. A PR may ask for less, never more. |
 | `EPHEMERAL_PREVIEW_PIDS` (also `PREVIEW_PIDS`) | `256` | `.env` | Process-count limit per preview container. A PR may ask for less, never more. |
 | `EPHEMERAL_PREVIEW_READY_TIMEOUT` (also `PREVIEW_READY_TIMEOUT`) | `180` | `.env` | Seconds allowed for `docker compose up --wait` and for the HTTP readiness probe through Traefik. |
-| `TRAEFIK_INTERNAL_URL` | `http://traefik:80` | override only | Traefik address the backend probes previews through (with the preview's `Host` header). |
+| `TRAEFIK_INTERNAL_URL` | `http://traefik:80` | `.env` | Traefik address the backend probes previews through (with the preview's `Host` header). |
 | `EPHEMERAL_TRAEFIK_CONTAINER` (also `TRAEFIK_CONTAINER`) | `traefik` | `.env` | Traefik container the backend connects to each preview's edge network after `up`, and disconnects before teardown. |
 | `EPHEMERAL_GUARD_CONTAINER` (also `GUARD_CONTAINER`) | `ephemeral-egress-guard` | `.env` | Egress guard container. It counts as active only while it is running and its healthcheck reports `healthy`. |
 | `EPHEMERAL_ALLOW_UNGUARDED` (also `ALLOW_UNGUARDED`) | `false` | `.env` | With an ingress other than `local`, previews are not built while the egress guard is inactive. `true` builds anyway and logs a warning: previews can then reach the LAN, the host and cloud metadata. |
-| `EPHEMERAL_BUILDER` (also `BUILDER`) | `isolated` | override only | `isolated` (default) builds every preview in a per-repo `docker-container` buildx builder on the guarded `ephemeral-build` bridge (`ephbuild0`), so build-time fetches, base-image pulls and `RUN` steps pass the egress guard and build caches are never shared across repos. `daemon` uses the Docker daemon's embedded BuildKit instead: build-time fetches are then NOT filtered (logged as a warning). Unknown values mean `isolated`. |
-| `EPHEMERAL_BUILDKIT_IMAGE` (also `BUILDKIT_IMAGE`) | `moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c` | override only | BuildKit image of the isolated builders (pin a version for reproducible builds). |
-| `EPHEMERAL_BUILDER_MEMORY` (also `BUILDER_MEMORY`) | `2g` | override only | Memory limit of each isolated builder container. Empty means no limit. |
-| `EPHEMERAL_BUILDER_CPUS` (also `BUILDER_CPUS`) | `2` | override only | CPU limit of each isolated builder container. Empty or `0` means no limit. |
-| `EPHEMERAL_MAX_SERVICES` (also `MAX_SERVICES`) | `20` | override only | Most services one preview's compose project may define; larger projects are refused with a PR comment. `0` disables the cap. |
-| `EPHEMERAL_IMAGE` | `ghcr.io/jkerketta/ephemeral-backend` | override only | Backend image repository (also read by docker-compose.yml). Previews may never reference it, so a PR cannot overwrite the image that runs with the Docker socket. |
-| `EPHEMERAL_MAX_CONCURRENT_BUILDS` (also `MAX_CONCURRENT_BUILDS`) | `2` | override only | Jobs the worker runs at once, across different PRs. One PR never has two jobs running. |
-| `EPHEMERAL_WORKER_POLL_INTERVAL` (also `WORKER_POLL_INTERVAL`) | `1` | override only | Seconds between job-queue polls (enqueues also wake the worker immediately). |
-| `EPHEMERAL_JOB_MAX_ATTEMPTS` (also `JOB_MAX_ATTEMPTS`) | `3` | override only | Attempts for a job that hits an unexpected error (backoff 30 s, 2 min, 10 min) before it is marked `dead`. Build failures are never retried. |
-| `EPHEMERAL_MAX_PREVIEWS` (also `MAX_PREVIEWS`) | `10` | override only | Cap on previews that are `building` or `running`. New PRs over the cap are refused with a PR comment; rebuilds of a running preview are never capped. `0` disables the cap. |
-| `EPHEMERAL_PREVIEW_TTL_HOURS` (also `PREVIEW_TTL_HOURS`) | `168` | override only | Previews idle this long (no push or other PR activity) are destroyed by the reconciler, with a PR comment. `0` disables the TTL. |
-| `EPHEMERAL_MIN_FREE_GB` (also `MIN_FREE_GB`) | `10` | override only | Builds are refused while the disk under `EPHEMERAL_DISK_GUARD_PATH` has less free space than this (GiB). `0` disables the disk guard. |
-| `EPHEMERAL_DISK_GUARD_PATH` (also `DISK_GUARD_PATH`) | `/` | override only | Path whose filesystem the disk guard checks, inside the backend container. Mount the Docker data root and point this at it to check the real build disk. |
-| `EPHEMERAL_BUILD_CACHE_KEEP_GB` (also `BUILD_CACHE_KEEP_GB`) | `10` | override only | The reconciler prunes the BuildKit cache down to this size (GiB). |
-| `EPHEMERAL_RECONCILE_INTERVAL` (also `RECONCILE_INTERVAL`) | `300` | override only | Seconds between reconciler passes (orphans, TTL, missing containers, Traefik edges, GC). `0` keeps only the startup pass. |
-| `EPHEMERAL_RUN_BACKGROUND_LOOPS` (also `RUN_BACKGROUND_LOOPS`) | `true` | override only | Run the job worker and the reconciler in this process. Tests and one-off admin commands turn it off. |
+| `EPHEMERAL_BUILDER` (also `BUILDER`) | `isolated` | `.env` | `isolated` (default) builds every preview in a per-repo `docker-container` buildx builder on the guarded `ephemeral-build` bridge (`ephbuild0`), so build-time fetches, base-image pulls and `RUN` steps pass the egress guard and build caches are never shared across repos. `daemon` uses the Docker daemon's embedded BuildKit instead: build-time fetches are then NOT filtered (logged as a warning). Unknown values mean `isolated`. |
+| `EPHEMERAL_BUILDKIT_IMAGE` (also `BUILDKIT_IMAGE`) | `moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c` | `.env` | BuildKit image of the isolated builders (pin a version for reproducible builds). |
+| `EPHEMERAL_BUILDER_MEMORY` (also `BUILDER_MEMORY`) | `2g` | `.env` | Memory limit of each isolated builder container. Empty means no limit. |
+| `EPHEMERAL_BUILDER_CPUS` (also `BUILDER_CPUS`) | `2` | `.env` | CPU limit of each isolated builder container. Empty or `0` means no limit. |
+| `EPHEMERAL_MAX_SERVICES` (also `MAX_SERVICES`) | `20` | `.env` | Most services one preview's compose project may define; larger projects are refused with a PR comment. `0` disables the cap. |
+| `EPHEMERAL_IMAGE` | `ghcr.io/jkerketta/ephemeral-backend` | `.env` | Backend image repository (also read by docker-compose.yml). Previews may never reference it, so a PR cannot overwrite the image that runs with the Docker socket. |
+| `EPHEMERAL_MAX_CONCURRENT_BUILDS` (also `MAX_CONCURRENT_BUILDS`) | `2` | `.env` | Jobs the worker runs at once, across different PRs. One PR never has two jobs running. |
+| `EPHEMERAL_WORKER_POLL_INTERVAL` (also `WORKER_POLL_INTERVAL`) | `1` | `.env` | Seconds between job-queue polls (enqueues also wake the worker immediately). |
+| `EPHEMERAL_JOB_MAX_ATTEMPTS` (also `JOB_MAX_ATTEMPTS`) | `3` | `.env` | Attempts for a job that hits an unexpected error (backoff 30 s, 2 min, 10 min) before it is marked `dead`. Build failures are never retried. |
+| `EPHEMERAL_MAX_PREVIEWS` (also `MAX_PREVIEWS`) | `10` | `.env` | Cap on previews that are `building` or `running`. New PRs over the cap are refused with a PR comment; rebuilds of a running preview are never capped. `0` disables the cap. |
+| `EPHEMERAL_PREVIEW_TTL_HOURS` (also `PREVIEW_TTL_HOURS`) | `168` | `.env` | Previews idle this long (no push or other PR activity) are destroyed by the reconciler, with a PR comment. `0` disables the TTL. |
+| `EPHEMERAL_MIN_FREE_GB` (also `MIN_FREE_GB`) | `10` | `.env` | Builds are refused while the disk under `EPHEMERAL_DISK_GUARD_PATH` has less free space than this (GiB). `0` disables the disk guard. |
+| `EPHEMERAL_DISK_GUARD_PATH` (also `DISK_GUARD_PATH`) | `/` | `.env` | Path whose filesystem the disk guard checks, inside the backend container. Mount the Docker data root and point this at it to check the real build disk. |
+| `EPHEMERAL_BUILD_CACHE_KEEP_GB` (also `BUILD_CACHE_KEEP_GB`) | `10` | `.env` | The reconciler prunes the BuildKit cache down to this size (GiB). |
+| `EPHEMERAL_RECONCILE_INTERVAL` (also `RECONCILE_INTERVAL`) | `300` | `.env` | Seconds between reconciler passes (orphans, TTL, missing containers, Traefik edges, GC). `0` keeps only the startup pass. |
+| `EPHEMERAL_RUN_BACKGROUND_LOOPS` (also `RUN_BACKGROUND_LOOPS`) | `true` | `.env` | Run the job worker and the reconciler in this process. Tests and one-off admin commands turn it off. |
 
 <!-- END GENERATED: settings -->
 
@@ -134,7 +134,8 @@ what the rules do.
 | `EPHEMERAL_GUARD_INTERFACES` | `eph+ docker0` | Host interfaces whose new connections are filtered, in `iptables -i` syntax. `eph+` matches every preview bridge; `docker0` is the default bridge that BuildKit `RUN` steps use. |
 | `EPHEMERAL_GUARD_BLOCK_CIDRS` | `10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32` | Forwarded destinations that are dropped (IPv4, space-separated): private ranges, link-local and cloud metadata, carrier-grade NAT and the Azure WireServer. Replacing the list replaces the defaults. |
 | `EPHEMERAL_GUARD_ALLOW_CIDRS` | (empty) | Forwarded destinations allowed before the drops, such as a LAN package mirror. Applies to forwarded traffic only, never to connections to the host itself. |
-| `EPHEMERAL_GUARD_ALLOW_DNS` | `true` | Allow TCP and UDP port 53 to any destination, so LAN resolvers keep working. |
+| `EPHEMERAL_GUARD_ALLOW_DNS` | `true` | Allow TCP and UDP port 53 (to `EPHEMERAL_GUARD_DNS_SERVERS`, or to any destination when that is empty). `false` allows no DNS at all. |
+| `EPHEMERAL_GUARD_DNS_SERVERS` | (empty) | Space-separated resolver IPs (IPv4 or IPv6, no prefix). When set, the port-53 exception applies only to these addresses. Empty keeps port 53 open to every address, so LAN and host resolvers work without configuration, but PR code can then reach any LAN host listening on port 53 and tunnel data over DNS. Set it to your resolvers (for example the IPs in the host's `/etc/resolv.conf`, or a public resolver) to close that. |
 | `EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS` | (empty) | Host TCP ports previews may connect to. With Docker's default userland proxy, a preview that calls the host's public IP (for example its own public URL in `acme` mode) reaches the host through INPUT and is dropped; `80 443` allows that hairpin. |
 | `EPHEMERAL_GUARD_INTERVAL` | `30` | Seconds between rule re-checks. Missing or changed rules are reinstalled. |
 
@@ -155,4 +156,4 @@ what the rules do.
 
 | Variable | Default | Reaches the backend | Description |
 |---|---|---|---|
-| `EPHEMERAL_METRICS` | enabled | override only | `0`, `false`, `no` or `off` makes `/metrics` answer 404. |
+| `EPHEMERAL_METRICS` | enabled | `.env` | `0`, `false`, `no` or `off` makes `/metrics` answer 404. |

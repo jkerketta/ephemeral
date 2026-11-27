@@ -1,8 +1,12 @@
 name: Release
 
 # Pushing a v* tag publishes ghcr.io/<owner>/ephemeral-backend:<version>
-# (linux/amd64, SBOM + max provenance) and a GitHub Release whose notes are
-# that version's CHANGELOG section. The tag must equal v + app.__version__.
+# (linux/amd64, SBOM + max provenance), signs it keylessly with cosign
+# (Sigstore, GitHub OIDC identity of this workflow at the tag) and creates a
+# GitHub Release whose notes are that version's CHANGELOG section plus the
+# image digest and a `cosign verify` command. The tag must equal
+# v + app.__version__. The job runs in the `release` environment (required
+# reviewers) and every action is pinned to a commit SHA; see docs/RELEASING.md.
 
 on:
   push:
@@ -19,11 +23,16 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Required reviewers gate this job (Settings -> Environments -> release).
+    environment: release
     permissions:
       contents: write # create the GitHub Release
-      packages: write # push to GHCR
+      packages: write # push to GHCR (image + signature)
+      id-token: write # keyless cosign signing (Sigstore Fulcio OIDC)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Verify tag, version and changelog
         id: meta
@@ -54,16 +63,17 @@ jobs:
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push backend image
-        uses: docker/build-push-action@v6
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ./backend
           platforms: linux/amd64
@@ -81,6 +91,32 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
 
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image (keyless)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          case "${DIGEST}" in
+            sha256:*) ;;
+            *) echo "::error::build-push-action returned no digest (${DIGEST})"; exit 1 ;;
+          esac
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Verify the signature
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "https://github.com/${WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            >/dev/null
+
       - name: Check anonymous pull
         env:
           REF: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
@@ -97,6 +133,8 @@ jobs:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ steps.meta.outputs.version }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
           notes="${RUNNER_TEMP}/notes.md"
@@ -111,6 +149,17 @@ jobs:
             echo
             echo "Upgrade an existing install with \`ephemeral update --to ${TAG}\`."
             echo "Backend image: \`${IMAGE}:${VERSION}\` (linux/amd64)."
+            echo
+            echo "## Verify the image"
+            echo
+            echo "Digest: \`${DIGEST}\`. The image is signed keylessly with Sigstore"
+            echo "by this repository's release workflow at ${TAG}:"
+            echo
+            echo '```sh'
+            echo "cosign verify ${IMAGE}@${DIGEST} \\"
+            echo "  --certificate-identity https://github.com/${WORKFLOW_REF} \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
           } > "${notes}"
           flags=(--title "Ephemeral ${TAG}" --notes-file "${notes}")
           if [ "${PRERELEASE}" = true ]; then flags+=(--prerelease); fi

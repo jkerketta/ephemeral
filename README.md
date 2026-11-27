@@ -92,9 +92,9 @@ Below, `example.com` is your Cloudflare zone, previews live under
    `init` opens a browser on a local page that sends a pre-filled App
    manifest to GitHub. Click **Create GitHub App**, and the CLI saves the App
    ID, webhook secret and private key. On a headless VM, run
-   `ephemeral init --no-browser`, note the port in the printed
-   `http://127.0.0.1:<port>/` URL, and forward it from your machine with
-   `ssh -L <port>:127.0.0.1:<port> <vm>` before opening the URL.
+   `ephemeral init --no-browser --port 8765`, forward the port from your
+   machine with `ssh -L 8765:127.0.0.1:8765 <you>@<vm>` (init prints the
+   exact command), then open `http://127.0.0.1:8765/`.
    The manual steps are in [`docs/GITHUB-APP.md`](./docs/GITHUB-APP.md).
 4. **Install the App** on the repos that should get previews (open the
    printed `.../installations/new` link and choose **Only select

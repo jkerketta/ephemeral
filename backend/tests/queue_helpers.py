@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
 from pathlib import Path
 
 import pytest
@@ -54,12 +55,16 @@ async def delivery_ids(factory: async_sessionmaker[AsyncSession]) -> list[str]:
 def signed_headers(
     event: str, body: bytes, delivery: str | None = None
 ) -> dict[str, str]:
+    """Signed webhook headers; ``delivery`` defaults to a fresh GUID
+    (pass ``""`` to omit the X-GitHub-Delivery header)."""
     sig = hmac.new(SECRET, body, hashlib.sha256).hexdigest()
     headers = {
         "X-GitHub-Event": event,
         "X-Hub-Signature-256": f"sha256={sig}",
         "Content-Type": "application/json",
     }
+    if delivery is None:
+        delivery = str(uuid.uuid4())
     if delivery:
         headers["X-GitHub-Delivery"] = delivery
     return headers

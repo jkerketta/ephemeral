@@ -42,9 +42,14 @@ host filesystem or start a privileged container. Consequently:
 - Keep the backend's own attack surface small. Its only public routes are
   `/webhook` and `/health`, reached through Traefik:
   - every webhook must carry a valid `X-Hub-Signature-256`; a blank
-    `GITHUB_WEBHOOK_SECRET` fails closed (`/webhook` answers 503, and the
-    installer and `ephemeral start` refuse to run);
-  - bodies are capped at 1 MiB, and a replayed delivery ID is refused (409);
+    `GITHUB_WEBHOOK_SECRET` fails closed (`/webhook` answers 503, and
+    `ephemeral start` refuses to run; the installer accepts a blank secret
+    only while no GitHub App is configured, because `ephemeral init` then
+    creates both);
+  - bodies are capped at 1 MiB; `X-GitHub-Delivery` is required (400
+    without it), and a replayed delivery ID or a replayed signed body
+    under a new ID is refused (409). GitHub signs no timestamp, so replay
+    protection lasts as long as the 24 h delivery retention;
   - `/ready` and `/metrics` are internal-only (see
     [Backend endpoints](#backend-endpoints)).
 - Anyone who compromises the backend owns the host. That is outside what

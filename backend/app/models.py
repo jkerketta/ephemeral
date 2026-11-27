@@ -94,12 +94,22 @@ class Job(Base):
 
 
 class Delivery(Base):
-    """Durable replay protection: X-GitHub-Delivery IDs seen (24 h TTL)."""
+    """Durable replay protection (24 h TTL): X-GitHub-Delivery IDs seen and
+    the SHA-256 of each verified body.
+
+    The delivery header is not covered by the HMAC, so whoever captured one
+    signed delivery could replay it under a fresh ID; the body hash catches
+    that. Rows written before revision 0003 have no hash (NULL).
+    """
 
     __tablename__ = "deliveries"
+    __table_args__ = (
+        Index("uq_deliveries_body_sha256", "body_sha256", unique=True),
+    )
 
     delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     repository: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    body_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

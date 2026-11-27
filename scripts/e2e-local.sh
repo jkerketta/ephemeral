@@ -125,11 +125,19 @@ cleanup() {
   fi
   remove_preview_resources
   if [[ -n "${COMPOSE_FILE}" && -f "${COMPOSE_FILE}" ]]; then
-    compose down -v --rmi local --remove-orphans >/dev/null 2>&1
     # The rules are host-global: remove them only if this run created them.
+    # Purge while the project still exists (a one-off `compose run` after
+    # `down` proved unreliable), with the guard stopped so it cannot
+    # re-install them.
     if [[ "${PURGE_GUARD_ON_EXIT}" == true ]]; then
-      guard_oneoff purge >/dev/null 2>&1 || warn "could not purge the e2e egress guard rules"
+      compose stop "${GUARD_SERVICE}" >/dev/null 2>&1
+      local purge_out
+      if ! purge_out="$(guard_oneoff purge 2>&1)"; then
+        warn "could not purge the e2e egress guard rules:"
+        printf '%s\n' "${purge_out}" | sed 's/^/  guard| /' >&2
+      fi
     fi
+    compose down -v --rmi local --remove-orphans >/dev/null 2>&1
     docker image rm "${E2E_IMAGE}" >/dev/null 2>&1
     docker network rm "${CONTROL_NETWORK}" >/dev/null 2>&1 # if `compose run` recreated it
   fi

@@ -58,16 +58,17 @@ def test_stop_keeps_guard_rules(cli, monkeypatch, capsys) -> None:
     assert "stop --purge" in capsys.readouterr().out
 
 
-def test_stop_purge_runs_guard_purge_after_down(cli, monkeypatch) -> None:
+def test_stop_purge_stops_guard_then_purges_then_downs(cli, monkeypatch) -> None:
     rec = Recorder()
     monkeypatch.setattr(cli.subprocess, "run", rec)
     assert cli.main(["stop", "--purge"]) == 0
-    down, purge = rec.calls
-    assert down[-1] == "down"
+    stop, purge, down = rec.calls
+    assert stop[-2:] == ["stop", "egress-guard"]
     assert purge[:2] == ["docker", "compose"]
     assert purge[purge.index("run"):] == [
         "run", "--rm", "--no-deps", "-T", "egress-guard", "/app/guard/egress-guard.sh", "purge",
     ]
+    assert down[-1] == "down"
 
 
 def test_stop_purge_keeps_profile(cli, monkeypatch, tmp_path) -> None:
@@ -75,21 +76,22 @@ def test_stop_purge_keeps_profile(cli, monkeypatch, tmp_path) -> None:
     rec = Recorder()
     monkeypatch.setattr(cli.subprocess, "run", rec)
     cli.main(["stop", "--purge"])
-    purge = rec.calls[-1]
-    assert purge[purge.index("--profile") + 1] == "cloudflare"
+    for call in rec.calls:
+        assert call[call.index("--profile") + 1] == "cloudflare"
 
 
-def test_stop_purge_failure_is_reported(cli, monkeypatch, capsys) -> None:
+def test_stop_purge_failure_still_stops_and_is_reported(cli, monkeypatch, capsys) -> None:
     rec = Recorder({"purge": 3})
     monkeypatch.setattr(cli.subprocess, "run", rec)
     with pytest.raises(SystemExit) as exc:
         cli.main(["stop", "--purge"])
     assert exc.value.code == 1
+    assert rec.calls[-1][-1] == "down"
     assert "Could not remove the egress guard's firewall rules" in capsys.readouterr().err
 
 
-def test_stop_purge_skipped_when_down_fails(cli, monkeypatch) -> None:
-    rec = Recorder({"down": 2})
+def test_stop_purge_aborts_when_guard_stop_fails(cli, monkeypatch) -> None:
+    rec = Recorder({"egress-guard": 2})
     monkeypatch.setattr(cli.subprocess, "run", rec)
     with pytest.raises(SystemExit) as exc:
         cli.main(["stop", "--purge"])

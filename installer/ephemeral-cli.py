@@ -466,12 +466,13 @@ GUARD_SERVICE = "egress-guard"
 GUARD_SCRIPT = "/app/guard/egress-guard.sh"
 
 
-def purge_egress_guard() -> None:
-    """Remove the egress guard's host firewall rules.
+def purge_egress_guard() -> bool:
+    """Remove the egress guard's host firewall rules; True on success.
 
     Runs the guard image's ``purge`` in a one-off container (host network,
-    NET_ADMIN, from the compose service definition), so it works while the
-    stack is down and needs no iptables on the host.
+    NET_ADMIN, from the compose service definition), so it needs no
+    iptables on the host. Call it with the guard stopped (a running guard
+    re-installs the rules) and before ``down``.
     """
     info("Removing the egress guard's host firewall rules...")
     result = run_compose(
@@ -480,28 +481,35 @@ def purge_egress_guard() -> None:
         check=False,
     )
     if result.returncode != 0:
-        fail(
-            "Could not remove the egress guard's firewall rules (exit "
-            f"{result.returncode}). They stay in place, blocking preview "
-            "networks only.\n  Fix: re-run 'ephemeral stop --purge' once the "
-            "guard image is available, or delete the EPHEMERAL-FWD/"
-            "EPHEMERAL-IN chains from the mangle table by hand."
-        )
+        return False
     ok("Egress guard rules removed.")
+    return True
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
     require_docker_running()
+    purge = getattr(args, "purge", False)
+    purged = True
+    if purge:
+        # Stop the guard first (a running guard re-installs the rules),
+        # then purge while the compose project still exists: a one-off
+        # `compose run` after `down` is unreliable.
+        run_compose(*compose_profile_args(), "stop", GUARD_SERVICE)
+        purged = purge_egress_guard()
     info("Stopping the Ephemeral stack (volumes are kept)...")
     run_compose(*compose_profile_args(), "down")
     ok("Stack stopped. Data volumes were preserved.")
-    # After `down`: a running guard would re-install the rules.
-    if getattr(args, "purge", False):
-        purge_egress_guard()
-    else:
+    if not purge:
         print(
             "  The egress guard's firewall rules stay in place (fail-safe); "
             "'ephemeral stop --purge' removes them."
+        )
+    elif not purged:
+        fail(
+            "Could not remove the egress guard's firewall rules. They stay in "
+            "place, blocking preview networks only.\n  Fix: re-run 'ephemeral "
+            "stop --purge', or delete the EPHEMERAL-FWD/EPHEMERAL-IN chains "
+            "from the mangle table by hand."
         )
 
 

@@ -7,22 +7,96 @@ breaking changes may land in any minor release.
 
 ## [0.1.0] - Unreleased
 
-First public release. Placeholder bullets; they are finalised at release time.
+First public release: early software, and breaking changes may land in any
+0.x release. Supported platform: Linux x86_64; macOS and Windows through
+Docker Desktop are best effort, without the network isolation guarantee.
 
-- **Isolation.** Each preview gets its own proxy network, so previews cannot
-  reach each other, the backend or the database.
-- **Egress guard.** Preview networks and builds are blocked from the LAN, the
-  host and cloud metadata addresses; fail-closed unless explicitly overridden.
-- **Fork policy.** The `ephemeral:preview` label is re-verified at build time
-  against the labeler's repository permission.
-- **Releases.** Tagged releases and a prebuilt backend image on GHCR; a fresh
-  install no longer builds the backend locally.
-- **Installer preflight.** Checks OS, architecture, Docker and Compose
-  versions, disk space and ports, and prints a fix for each failure.
-- **`ephemeral update`.** Moves to the latest release tag (or `--to vX.Y.Z`).
-- **License.** Apache-2.0.
-- **Security policy.** `SECURITY.md`, `docs/SECURITY-MODEL.md`, and a Code of
-  Conduct.
+### Security and isolation
+
+- **Per-preview networks (W2.1).** Previews no longer join the shared
+  `ephemeral-proxy` network. Every network of a preview's compose project
+  gets a project-scoped name and an `eph<hash>` host bridge; the backend
+  connects Traefik to the preview's edge network after `up`, detaches it
+  before `up` and every teardown, and the reconciler re-attaches it.
+  Previews can no longer reach each other's containers directly.
+- **Egress guard (W2.2).** New `egress-guard` service
+  (`backend/guard/egress-guard.sh`, container `ephemeral-egress-guard`):
+  host firewall rules in mangle-table chains `EPHEMERAL-FWD`/`EPHEMERAL-IN`
+  drop new connections from preview bridges and `docker0` (BuildKit `RUN`
+  steps) to private ranges, link-local and cloud metadata, carrier-grade
+  NAT, the Azure WireServer and the host itself, while DNS, replies and the
+  public internet still work. No forwarded IPv6 for previews. Re-checked
+  every 30 s, kept when the guard stops (fail-safe), removed by
+  `ephemeral stop --purge`. Configured with `EPHEMERAL_GUARD_*`.
+- **Fail-closed builds (W2.3).** With an ingress other than `local`,
+  previews are not built while the guard container is not running and
+  healthy, unless `EPHEMERAL_ALLOW_UNGUARDED=true` (logged per build).
+  `/health` reports `egress_guard: active|inactive|unguarded`.
+- **Build-time fork check (W2.4).** Before every build, the fork label's most
+  recent add is looked up through the issue events API and its author must
+  have write, maintain or admin access. A label applied by a triage user no
+  longer builds on later pushes. Any GitHub API error refuses the build.
+- `/ready` and `/metrics` refuse every proxied request (any `Forwarded`,
+  `X-Forwarded-*` or `X-Real-Ip` header); scrape them directly on the
+  Docker network.
+- The installer warns once when the host does not look dedicated (a desktop
+  session or other containers).
+
+### Releases and installation
+
+- **Versioning.** One version source (`backend/app/__init__.py`), reported by
+  `/health`, `ephemeral --version` and the image's OCI labels.
+- **Published image.** Tagged releases build `linux/amd64`
+  `ghcr.io/jkerketta/ephemeral-backend:<version>` with SBOM and provenance,
+  and publish GitHub release notes from this file. `docker-compose.yml`
+  pulls the image; a fresh install never builds the backend.
+  `docker-compose.dev.yml` builds it from the checkout, and the CLI adds it
+  in dev mode (`EPHEMERAL_DEV`, or a checkout that is not on a release tag).
+- **Install from a release tag.** The one documented install is a tagged
+  clone followed by `./installer/install.sh`; the installer no longer clones
+  or pulls `main`. `ephemeral install-command` prints the command.
+- **Installer preflight.** Checks the platform (non-Linux-x86_64 warns and
+  continues), Docker ≥ 24, Compose ≥ 2.24, 20 GB free disk and ports 80/443,
+  and prints a fix for each failure (`--skip-preflight` to continue anyway).
+  Also available as `ephemeral preflight`; `ephemeral doctor` adds the host
+  checks after the smoke check.
+- **`ephemeral update`** moves to the latest release tag (`--to vX.Y.Z`,
+  `--pre`) instead of `main`, refuses a dirty work tree, pulls the images
+  before touching `.env`, restores the previous checkout when that fails,
+  then writes `EPHEMERAL_VERSION` and restarts. Migrations run on start.
+- Dependabot for pip, Docker images, Compose and GitHub Actions.
+
+### Fixes
+
+- Reconciler and admin rebuilds no longer reset a preview's TTL clock, so a
+  rebuild cannot keep a preview alive forever. Jobs carry a `reason`
+  (migration `0002_job_reason`), and `ephemeral_teardowns_total` is labeled
+  by it.
+- Unknown `.env` keys (compose-only variables, the retired `APP_VERSION`) no
+  longer stop the backend from starting.
+- `ephemeral doctor`'s database checks use the backend's own `DATABASE_URL`,
+  so they pass with the password the installer generates.
+
+### Docs and project
+
+- Apache-2.0 license, `SECURITY.md` (private vulnerability reporting),
+  `CONTRIBUTING.md`, Code of Conduct, issue and PR templates.
+- README rewritten around a Cloudflare Tunnel quick start, with known
+  limitations; new `docs/SECURITY-MODEL.md` and `docs/CONFIGURATION.md`
+  (settings table generated by `scripts/gen-config-docs.py` and checked in
+  CI); `docs/OPERATOR-RUNBOOK.md`, `docs/GITHUB-APP.md` and `docs/INGRESS.md`
+  updated for this release. Design records moved to `docs/history/`.
+- CI: `ruff` lint gate, and end-to-end isolation scenarios (build-time and
+  runtime egress, cross-preview, guard stop/purge) in `scripts/e2e-local.sh`.
+
+### Upgrading from a pre-release install
+
+- The backend version can no longer be set with `APP_VERSION`; remove it from
+  `.env`.
+- The stack gains the `egress-guard` service. With `cloudflare-tunnel` or
+  `acme` ingress, check it is healthy (`ephemeral status`) before expecting
+  builds.
+- Existing previews move to their own networks on their next rebuild.
 
 ## Pre-release history
 

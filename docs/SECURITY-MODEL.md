@@ -179,8 +179,9 @@ preview containers and image builds from reaching your network.
 - **Lifecycle.** The guard re-checks the rules every
   `EPHEMERAL_GUARD_INTERVAL` seconds (30) and reinstalls missing or changed
   ones. The rules **stay in place when the guard stops** (fail-safe);
-  `ephemeral stop --purge` removes them, by running the guard's `purge` in a
-  one-off container after the stack is down.
+  `ephemeral stop --purge` removes them: it stops the guard (a running guard
+  would reinstall them), runs the guard's `purge` in a one-off container,
+  then takes the stack down.
 - **The guard's own privileges:** host networking, `NET_ADMIN` and `NET_RAW`
   only, read-only root filesystem, no Docker socket and no host files.
 - **Health.** The Docker healthcheck runs `egress-guard.sh check`, which

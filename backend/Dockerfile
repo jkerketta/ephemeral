@@ -23,8 +23,11 @@ ARG DOCKER_CLI_TGZ_SHA256_X86_64=4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429d
 ARG DOCKER_CLI_TGZ_SHA256_AARCH64=e6b53725a73763ab3f988c73f8772eaed429754c1a579db5ff11f21990fd1817
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates curl coreutils \
+    && apt-get install -y --no-install-recommends git ca-certificates curl coreutils iptables \
     && rm -rf /var/lib/apt/lists/*
+# iptables (Debian's default iptables-nft) is only used by the egress-guard
+# service (guard/egress-guard.sh, host network + NET_ADMIN); the backend
+# itself never touches the host firewall.
 
 # Docker CLI (static binary) + Compose v2 plugin into a cli-plugins
 # search path, so `docker compose ...` works for any user in the image.

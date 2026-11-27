@@ -118,6 +118,9 @@ class TestBackendEnvironment:
             ("EPHEMERAL_PREVIEW_CPUS", "preview_cpus"),
             ("EPHEMERAL_PREVIEW_PIDS", "preview_pids"),
             ("EPHEMERAL_PREVIEW_READY_TIMEOUT", "preview_ready_timeout"),
+            ("EPHEMERAL_GUARD_CONTAINER", "guard_container"),
+            ("EPHEMERAL_ALLOW_UNGUARDED", "allow_unguarded"),
+            ("EPHEMERAL_TRAEFIK_CONTAINER", "traefik_container"),
         ],
     )
     def test_forwarded_with_config_defaults(

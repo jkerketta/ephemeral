@@ -7,7 +7,8 @@ docker compose and inspect the preview environments it orchestrates.
 Usage:
     ephemeral init [--org ORG]   Create the GitHub App (manifest flow) and write .env.
     ephemeral start [--build]    Start the Ephemeral stack and wait until healthy.
-    ephemeral stop               Stop the stack (volumes are preserved).
+    ephemeral stop [--purge]     Stop the stack (volumes are preserved); --purge
+                                 also removes the egress guard's firewall rules.
     ephemeral status             Show container states, health, and preview count.
     ephemeral logs [SERVICE]     Follow compose logs (optionally for one service).
     ephemeral logs --preview OWNER/REPO N   Follow one preview's compose logs.
@@ -461,11 +462,47 @@ def cmd_start(args: argparse.Namespace) -> None:
         )
 
 
-def cmd_stop(_args: argparse.Namespace) -> None:
+GUARD_SERVICE = "egress-guard"
+GUARD_SCRIPT = "/app/guard/egress-guard.sh"
+
+
+def purge_egress_guard() -> None:
+    """Remove the egress guard's host firewall rules.
+
+    Runs the guard image's ``purge`` in a one-off container (host network,
+    NET_ADMIN, from the compose service definition), so it works while the
+    stack is down and needs no iptables on the host.
+    """
+    info("Removing the egress guard's host firewall rules...")
+    result = run_compose(
+        *compose_profile_args(),
+        "run", "--rm", "--no-deps", "-T", GUARD_SERVICE, GUARD_SCRIPT, "purge",
+        check=False,
+    )
+    if result.returncode != 0:
+        fail(
+            "Could not remove the egress guard's firewall rules (exit "
+            f"{result.returncode}). They stay in place, blocking preview "
+            "networks only.\n  Fix: re-run 'ephemeral stop --purge' once the "
+            "guard image is available, or delete the EPHEMERAL-FWD/"
+            "EPHEMERAL-IN chains from the mangle table by hand."
+        )
+    ok("Egress guard rules removed.")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
     require_docker_running()
     info("Stopping the Ephemeral stack (volumes are kept)...")
     run_compose(*compose_profile_args(), "down")
     ok("Stack stopped. Data volumes were preserved.")
+    # After `down`: a running guard would re-install the rules.
+    if getattr(args, "purge", False):
+        purge_egress_guard()
+    else:
+        print(
+            "  The egress guard's firewall rules stay in place (fail-safe); "
+            "'ephemeral stop --purge' removes them."
+        )
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
@@ -1482,6 +1519,11 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.set_defaults(func=cmd_start)
 
     stop_parser = subparsers.add_parser("stop", help="Stop the Ephemeral stack (keeps volumes)")
+    stop_parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="Also remove the egress guard's host firewall rules (kept by default, fail-safe)",
+    )
     stop_parser.set_defaults(func=cmd_stop)
 
     status_parser = subparsers.add_parser("status", help="Show container states, health, and preview count")

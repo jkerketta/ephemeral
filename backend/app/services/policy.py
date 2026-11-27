@@ -5,6 +5,11 @@ to a :class:`Decision`. The one input it cannot know offline — whether
 the person who added the fork label may authorize a build — is flagged
 via ``Decision.check_maintainer`` and resolved by the caller with
 :func:`is_maintainer`.
+
+That webhook-time check is a cheap early filter only. The authoritative
+gate is :func:`build_authorization_refusal`, run by the pipeline before
+every build (W2.4): a label outlives the event that added it, so each
+build re-derives who added it from the issue events API.
 """
 
 from __future__ import annotations
@@ -193,6 +198,117 @@ async def is_maintainer(
         str(data.get("role_name") or "").lower(),
     }
     return bool(roles & MAINTAINER_PERMISSIONS)
+
+
+def pr_is_fork(pr: Any, owner: str, repo: str) -> bool:
+    """True unless the PR's head repo is the base repo (``owner/repo``).
+
+    A missing/null ``head.repo`` (deleted fork) counts as a fork.
+    """
+    head = pr.get("head") if isinstance(pr, dict) else None
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    return not isinstance(name, str) or name.lower() != f"{owner}/{repo}".lower()
+
+
+def latest_label_event(
+    events: list[dict[str, Any]], label: str
+) -> dict[str, Any] | None:
+    """The newest ``labeled``/``unlabeled`` event for ``label``, or None.
+
+    Events are ordered by ``(created_at, id)`` rather than trusting the
+    API's page order, so a removal can never hide behind an older add.
+    """
+    matching = [
+        (index, event)
+        for index, event in enumerate(events)
+        if isinstance(event, dict)
+        and event.get("event") in ("labeled", "unlabeled")
+        and isinstance(event.get("label"), dict)
+        and _same_label(event["label"].get("name"), label)
+    ]
+    if not matching:
+        return None
+
+    def order(item: tuple[int, dict[str, Any]]) -> tuple[str, int, int]:
+        index, event = item
+        raw_id = event.get("id")
+        event_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+        return (str(event.get("created_at") or ""), event_id, index)
+
+    return max(matching, key=order)[1]
+
+
+def _waiting(label: str, detail: str = "") -> str:
+    reason = f"waiting for a maintainer to apply the '{label}' label"
+    return f"{reason} ({detail})" if detail else reason
+
+
+async def build_authorization_refusal(
+    github: "GitHubService",
+    owner: str,
+    repo: str,
+    pr_number: int,
+    settings: Settings,
+) -> str | None:
+    """Build-time fork re-check (W2.4); None means the build may proceed.
+
+    Authoritative over the webhook-time check: a label survives pushes,
+    so every build re-verifies, from the issue events API, that the
+    newest ``labeled`` event for the fork label (with no later
+    ``unlabeled``) was made by someone with write/maintain/admin access.
+    Fails closed on any API error. ``EPHEMERAL_FORK_PRS=allow`` skips it.
+    """
+    mode = fork_policy(settings)
+    if mode == "allow":
+        return None
+    label = settings.fork_label
+    try:
+        pr = await github.get_pr_details(owner, repo, pr_number)
+    except Exception:  # noqa: BLE001 - fail closed on any error
+        logger.warning(
+            "Build-time trust check: PR %s/%s#%d lookup failed; not building",
+            owner, repo, pr_number, exc_info=True,
+        )
+        return (
+            "could not verify the pull request's origin (GitHub API error); "
+            "preview not built, push again to retry"
+        )
+    if not pr_is_fork(pr, owner, repo):
+        return None
+    if mode == "deny":
+        return "fork PRs are not previewed on this server (EPHEMERAL_FORK_PRS=deny)"
+    current = [
+        entry.get("name")
+        for entry in (pr.get("labels") or [])
+        if isinstance(entry, dict)
+    ]
+    if not any(_same_label(name, label) for name in current):
+        return _waiting(label)
+    try:
+        events = await github.get_issue_events(owner, repo, pr_number)
+    except Exception:  # noqa: BLE001 - fail closed on any error
+        logger.warning(
+            "Build-time trust check: issue events for %s/%s#%d unavailable; "
+            "not building",
+            owner, repo, pr_number, exc_info=True,
+        )
+        return _waiting(label, "could not verify who added it: GitHub API error")
+    event = latest_label_event(events, label)
+    if event is None or event.get("event") != "labeled":
+        return _waiting(label)
+    actor = event.get("actor")
+    login = actor.get("login") if isinstance(actor, dict) else None
+    if not isinstance(login, str) or not login:
+        return _waiting(label, "the account that added it no longer exists")
+    if not await is_maintainer(github, owner, repo, login):
+        logger.info(
+            "Fork label on %s/%s#%d was added by %s, who lacks write access; "
+            "not building",
+            owner, repo, pr_number, login,
+        )
+        return _waiting(label, f"it was added by {login}, who lacks write access")
+    return None
 
 
 def warn_insecure_exposure(settings: Settings) -> bool:

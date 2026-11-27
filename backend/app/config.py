@@ -166,6 +166,33 @@ class Settings(BaseSettings):
     # Internal Traefik address the backend uses for the readiness probe.
     traefik_internal_url: str = "http://traefik:80"
 
+    # --- v0.1 isolation (PRD W2.1, W2.3) -------------------------------
+    # Traefik container the backend connects to each preview's own edge
+    # network (``<project>_default``) after ``up`` and disconnects before
+    # any ``compose down``. Previews never join the shared proxy network.
+    traefik_container: str = Field(
+        default="traefik",
+        validation_alias=AliasChoices(
+            "EPHEMERAL_TRAEFIK_CONTAINER", "TRAEFIK_CONTAINER"
+        ),
+    )
+    # Egress guard (host firewall for preview networks). "Active" means
+    # this container exists, is running and its healthcheck is healthy.
+    guard_container: str = Field(
+        default="ephemeral-egress-guard",
+        validation_alias=AliasChoices(
+            "EPHEMERAL_GUARD_CONTAINER", "GUARD_CONTAINER"
+        ),
+    )
+    # With a non-local ingress, previews are not built while the guard is
+    # inactive unless this is true (then a warning is logged per build).
+    allow_unguarded: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "EPHEMERAL_ALLOW_UNGUARDED", "ALLOW_UNGUARDED"
+        ),
+    )
+
     # --- V2 Phase C (plan C1-C4) -------------------------------------
     # Durable job worker: concurrent builds across distinct PRs (one job
     # per PR at a time), poll interval, retry budget before "dead".

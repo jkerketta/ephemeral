@@ -76,6 +76,7 @@ class TestComposeErrorsAreSanitized:
     @pytest.mark.asyncio
     async def test_compose_down_error_is_sanitized(self) -> None:
         service = DockerService()
+        service._client = MagicMock()  # Traefik detach (C2)
         hostile = b"\x1b]0;pwned\x07boom"
         with patch(
             "app.services.docker.subprocess.run",

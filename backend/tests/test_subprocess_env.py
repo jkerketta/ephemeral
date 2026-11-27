@@ -94,6 +94,7 @@ def test_compose_steps_pass_minimal_env(
         "    environment: ['X=${GITHUB_WEBHOOK_SECRET}']\n"
     )
     service = DockerService(settings=settings)
+    service._client = MagicMock()  # Traefik detach before down (C2)
     with patch(
         "app.services.docker.subprocess.run",
         return_value=MagicMock(returncode=0, stdout=b"{}", stderr=b""),
@@ -206,6 +207,7 @@ def test_real_child_processes_never_see_secrets(
     compose_file = tmp_path / "compose.yaml"
     compose_file.write_text("services:\n  web:\n    image: alpine\n")
     service = DockerService(settings=settings)
+    service._client = MagicMock()  # Traefik detach before down (C2)
     service._fetch_pr_head_sync("o", "r", 1, SHA, tmp_path / "r", token="tok")
     service.normalize_compose("proj", compose_file, tmp_path)
     service._compose_build_sync("proj", [compose_file], tmp_path, None)

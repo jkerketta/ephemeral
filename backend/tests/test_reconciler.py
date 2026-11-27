@@ -59,6 +59,7 @@ def _docker(containers: list[dict[str, Any]] | Exception | None = None) -> Magic
         docker.list_managed_containers = AsyncMock(return_value=containers or [])
     docker.sweep_stale_images = AsyncMock(return_value=[])
     docker.prune_build_cache = AsyncMock()
+    docker.ensure_traefik_edges = AsyncMock(return_value=0)
     return docker
 
 

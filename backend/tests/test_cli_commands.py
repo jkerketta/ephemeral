@@ -152,36 +152,13 @@ def test_logs_preview_failure_exit_code(cli, monkeypatch) -> None:
     assert exc.value.code == 3
 
 
-def test_update_pulls_then_rebuilds_then_waits(cli, rec, monkeypatch, tmp_path) -> None:
-    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_SECRET=s3cret\n")
-    monkeypatch.setattr(cli, "wait_for_health", lambda _t: True)
-    assert cli.main(["update"]) == 0
-    pull, up = rec.calls[0][0], rec.calls[1][0]
-    assert pull == ["git", "-C", str(tmp_path), "pull", "--ff-only"]
-    assert up[-3:] == ["up", "-d", "--build"]
-
-
-def test_update_stops_when_pull_fails(cli, monkeypatch, tmp_path) -> None:
-    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_SECRET=s3cret\n")
-    recorder = Recorder(returncode=1)
-    monkeypatch.setattr(cli.subprocess, "run", recorder)
-    with pytest.raises(SystemExit):
-        cli.main(["update"])
-    assert len(recorder.calls) == 1  # no compose up after a failed pull
+# `ephemeral update` (release tags, W3.6) is covered by test_cli_update.py.
 
 
 def test_update_refuses_without_secret(cli, rec) -> None:
     with pytest.raises(SystemExit):
         cli.main(["update"])
     assert rec.calls == []
-
-
-def test_update_unhealthy_fails(cli, rec, monkeypatch, tmp_path) -> None:
-    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_SECRET=s3cret\n")
-    monkeypatch.setattr(cli, "wait_for_health", lambda _t: False)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["update"])
-    assert exc.value.code == 1
 
 
 def test_doctor_runs_smoke_check_and_returns_its_code(cli, monkeypatch, tmp_path) -> None:

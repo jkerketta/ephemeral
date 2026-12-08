@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Ephemeral installer.
 #
-# Usage:
-#   git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh
-#   ./install.sh [--ci]
+# Install (the one documented command, W3.4):
+#   git clone --branch v0.1.0 https://github.com/jkerketta/ephemeral && cd ephemeral && ./installer/install.sh
 #
-# The curl|sh form returns when the repository goes public:
-#   curl -fsSL https://raw.githubusercontent.com/jkerketta/ephemeral/main/installer/install.sh | bash
+#   ./installer/install.sh [--ci] [--skip-preflight]
 #
-# Idempotent: safe to re-run. Never prints secret values back to the terminal.
+# Runs from a release checkout and never moves it: upgrades are
+# `ephemeral update`. Idempotent: safe to re-run. Never prints secret
+# values back to the terminal.
 
 set -euo pipefail
 
-REPO_URL="${EPHEMERAL_REPO_URL:-https://github.com/jkerketta/ephemeral.git}"
-INSTALL_DIR="${EPHEMERAL_INSTALL_DIR:-$HOME/.ephemeral}"
+# Must equal the header line above and `ephemeral install-command`
+# (tests/test_versioning.py).
+INSTALL_COMMAND="git clone --branch v0.1.0 https://github.com/jkerketta/ephemeral && cd ephemeral && ./installer/install.sh"
 CI_MODE=false
 INTERACTIVE=false
+SKIP_PREFLIGHT=false
+case "${EPHEMERAL_SKIP_PREFLIGHT:-}" in
+  1|true|yes) SKIP_PREFLIGHT=true ;;
+esac
 
 log()  { printf '\033[36m==>\033[0m %s\n' "$1"; }
 ok()   { printf '\033[32m ✔ \033[0m%s\n' "$1"; }
@@ -26,7 +31,10 @@ usage() {
   cat <<'EOF'
 Ephemeral installer
 
-Usage: install.sh [--ci]
+Usage: install.sh [--ci] [--skip-preflight]
+
+Run it from an Ephemeral checkout:
+  git clone --branch v0.1.0 https://github.com/jkerketta/ephemeral && cd ephemeral && ./installer/install.sh
 
 Options:
   --ci     Non-interactive mode: configure only from environment variables
@@ -34,17 +42,23 @@ Options:
            TRAEFIK_DOMAIN, EPHEMERAL_INGRESS, CLOUDFLARE_TUNNEL_TOKEN,
            ACME_EMAIL, EPHEMERAL_TUNNEL_HOST). Unset variables keep the
            values already in .env.
+  --skip-preflight
+           Report failed host checks (Docker >= 24, Compose >= 2.24, 20 GB
+           free disk, ports 80/443 in acme mode) as warnings and continue.
+           Unsupported; same as EPHEMERAL_SKIP_PREFLIGHT=1.
   -h, --help  Show this help.
 
-Environment overrides:
-  EPHEMERAL_REPO_URL      Git URL to clone (default: upstream repo)
-  EPHEMERAL_INSTALL_DIR   Install location (default: ~/.ephemeral)
+Environment:
+  EPHEMERAL_SKIP_PREFLIGHT=1     Same as --skip-preflight.
+  EPHEMERAL_SKIP_HOST_WARNING=1  Never show the one-time "this host does not
+                                 look dedicated" warning.
 EOF
 }
 
 for arg in "$@"; do
   case "${arg}" in
     --ci) CI_MODE=true ;;
+    --skip-preflight) SKIP_PREFLIGHT=true ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: ${arg} (try --help)" ;;
   esac
@@ -116,13 +130,44 @@ upsert_env_values() {
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
+# Only Linux x86_64 is supported; anything else is best effort (the
+# preflight below warns and continues).
 case "${OS}" in
   Darwin) PLATFORM="macOS" ;;
   Linux)  PLATFORM="Linux" ;;
-  *) die "Unsupported platform '${OS}'. Ephemeral supports macOS and Linux." ;;
+  *)      PLATFORM="${OS}" ;;
 esac
 
 log "Detected ${PLATFORM} (${ARCH})"
+
+# Resolve the checkout this script belongs to. There is no clone fallback:
+# the documented install is a tagged clone, and re-runs never move it.
+SCRIPT_FILE="${BASH_SOURCE[0]:-}"
+REPO_DIR=""
+if [[ -n "${SCRIPT_FILE}" && -f "${SCRIPT_FILE}" ]]; then
+  GUESS_DIR="$(cd "$(dirname "${SCRIPT_FILE}")/.." && pwd)"
+  if [[ -f "${GUESS_DIR}/docker-compose.yml" && -f "${GUESS_DIR}/installer/ephemeral-cli.py" ]]; then
+    REPO_DIR="${GUESS_DIR}"
+  fi
+fi
+if [[ -z "${REPO_DIR}" ]]; then
+  die "install.sh must run from an Ephemeral checkout. Install with:
+  ${INSTALL_COMMAND}"
+fi
+CLI="${REPO_DIR}/installer/ephemeral-cli.py"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  die "python3 is required (the 'ephemeral' CLI is a Python 3 script).
+  Fix: sudo apt-get install -y python3   (macOS: xcode-select --install)"
+fi
+
+run_preflight() {
+  # run_preflight <cli preflight args...> — exits on a hard failure.
+  local args=(preflight "$@")
+  [[ "${SKIP_PREFLIGHT}" == true ]] && args+=(--warn-only)
+  [[ "${CI_MODE}" == true ]] && args+=(--non-interactive)
+  python3 "${CLI}" "${args[@]}" || die "Preflight failed (see the fixes above). To continue anyway, unsupported: re-run with --skip-preflight."
+}
 
 if ! command -v docker >/dev/null 2>&1; then
   warn "Docker is required but not installed."
@@ -168,28 +213,12 @@ fi
 ok "docker compose v2 found"
 
 # ---------------------------------------------------------------------------
-# 2. Resolve / fetch the repository
+# 2. Host preflight (W3.5/W2.8): platform, Docker/Compose versions, disk,
+#    one-time dedicated-host warning. Ports are checked once the ingress
+#    mode is known (section 3).
 # ---------------------------------------------------------------------------
-SCRIPT_FILE="${BASH_SOURCE[0]:-}"
-REPO_DIR="${INSTALL_DIR}"
-if [[ -n "${SCRIPT_FILE}" && -f "${SCRIPT_FILE}" ]]; then
-  GUESS_DIR="$(cd "$(dirname "${SCRIPT_FILE}")/.." && pwd)"
-  if [[ -f "${GUESS_DIR}/docker-compose.yml" && -e "${GUESS_DIR}/.git" ]]; then
-    log "Running from an existing checkout at ${GUESS_DIR}; using it directly."
-    REPO_DIR="${GUESS_DIR}"
-  fi
-fi
-
-if [[ ! -e "${REPO_DIR}/.git" ]]; then
-  log "Cloning Ephemeral into ${INSTALL_DIR}..."
-  git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}" \
-    || die "Failed to clone ${REPO_URL}. Check your network and git config, then retry."
-else
-  log "Updating existing installation in ${REPO_DIR}..."
-  git -C "${REPO_DIR}" pull --ff-only origin HEAD \
-    || warn "git pull failed; keeping the existing checkout as-is."
-fi
-ok "Repository ready at ${REPO_DIR}"
+run_preflight --only host
+ok "Using Ephemeral $(python3 "${CLI}" --version | awk '{print $2}') at ${REPO_DIR} (upgrade later with 'ephemeral update')"
 
 # ---------------------------------------------------------------------------
 # 3. Prepare .env
@@ -342,14 +371,21 @@ fi
 if [[ -z "${KEY_PATH}" ]]; then
   warn "GITHUB_APP_PRIVATE_KEY_PATH is not set; set it later in ${ENV_FILE}."
 fi
-if [[ -z "${WEBHOOK_SECRET}" ]]; then
-  # Fail closed: without this secret anyone who finds the tunnel URL can
-  # forge signed webhooks and make Ephemeral build and run attacker-chosen
-  # code on the host. The backend also refuses every delivery until it is
-  # configured, so completing the install would buy nothing.
-  die "GITHUB_WEBHOOK_SECRET is not set; refusing to complete the install.
-  Fix: edit ${ENV_FILE} and set GITHUB_WEBHOOK_SECRET=<a long random string>
-       (e.g. \$(openssl rand -hex 32)), then re-run this installer."
+INIT_PENDING=false
+if [[ -z "${WEBHOOK_SECRET}" && -z "${APP_ID}" ]]; then
+  # No GitHub App yet: the intended next step is `ephemeral init`, which
+  # creates the App and writes GITHUB_WEBHOOK_SECRET. Nothing runs until
+  # then: `ephemeral start` refuses a blank secret and /webhook answers 503.
+  INIT_PENDING=true
+  warn "GITHUB_WEBHOOK_SECRET is not set yet; run 'ephemeral init' next (it creates the GitHub App and the secret). 'ephemeral start' refuses to run until then."
+elif [[ -z "${WEBHOOK_SECRET}" ]]; then
+  # Fail closed: an App is configured by hand but has no secret, so anyone
+  # who finds the tunnel URL could forge signed webhooks and make Ephemeral
+  # build and run attacker-chosen code on the host.
+  die "GITHUB_WEBHOOK_SECRET is not set but GITHUB_APP_ID is; refusing to complete the install.
+  Fix: edit ${ENV_FILE} and set GITHUB_WEBHOOK_SECRET=<the App's webhook secret>
+       (e.g. \$(openssl rand -hex 32), also entered in the App settings), then
+       re-run this installer, or run 'ephemeral init' to create a new App."
 fi
 
 umask 077
@@ -399,6 +435,10 @@ if [[ "${INGRESS}" != "local" && -z "$(read_env_value EPHEMERAL_PREVIEW_BASIC_AU
   warn "Previews will be publicly reachable. Set EPHEMERAL_PREVIEW_BASIC_AUTH or protect *.${DOMAIN:-<domain>} with Cloudflare Access (docs/INGRESS.md)."
 fi
 
+# Ports 80/443 (hard failure only in acme mode; the CLI reads the
+# ingress mode just written to .env).
+EPHEMERAL_INGRESS="${INGRESS}" run_preflight --only ports
+
 # ---------------------------------------------------------------------------
 # 4. CLI on PATH
 # ---------------------------------------------------------------------------
@@ -420,15 +460,25 @@ case "${INGRESS}" in
        expose port 80 with any tunnel and set EPHEMERAL_TUNNEL_HOST (docs/INGRESS.md)." ;;
 esac
 
+if [[ "${INIT_PENDING}" == true ]]; then
+  APP_STEP="Create and install the GitHub App (required: it also writes
+       GITHUB_WEBHOOK_SECRET, without which 'ephemeral start' refuses to run):"
+else
+  APP_STEP="Create and install the GitHub App, either automatically:"
+fi
+
 cat <<EOF
 
   Ephemeral is installed (ingress: ${INGRESS}).
 
   Next steps:
 
-    1. Create and install the GitHub App, either automatically:
+    1. ${APP_STEP}
 
          ephemeral init --webhook-host ${WEBHOOK_HOST:-<webhook-host>}
+
+       (on a headless VM add --port 8765 and forward it first:
+        ssh -L 8765:127.0.0.1:8765 <you>@<this-host>)
 
        or by hand: docs/GITHUB-APP.md
 
@@ -442,6 +492,6 @@ cat <<EOF
 
          https://${WEBHOOK_HOST:-<webhook-host>}/webhook
 
-  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|db|cloudflared] · ephemeral stop
+  Useful commands: ephemeral status · ephemeral logs [traefik|ephemeral|egress-guard|db|cloudflared] · ephemeral doctor · ephemeral update · ephemeral stop
 
 EOF

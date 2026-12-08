@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Ephemeral — self-hosted PR preview environments. Every pull request gets a live, disposable environment, automatically.">
+  <meta name="description" content="Ephemeral: self-hosted pull request previews. Every PR gets its Docker Compose stack built on your own server and a live HTTPS link.">
   <title>Ephemeral — Disposable preview environments for every pull request</title>
   <style>
     :root {
@@ -186,6 +186,8 @@
       font-size: 13px;
       color: var(--text-faint);
     }
+    .install-note a { color: var(--text-dim); }
+    .install-note a:hover { color: var(--accent); }
 
     /* ---------- Features ---------- */
     section { padding: 72px 0; }
@@ -289,13 +291,13 @@
 
   <header class="hero">
     <div class="container">
-      <span class="badge"><span class="dot"></span> Self-hosted · Open workflow · No vendor lock-in</span>
+      <span class="badge"><span class="dot"></span> Self-hosted · Apache-2.0 · v0.1.0 (early release)</span>
       <h1>Every PR gets its own<br><span class="grad">live environment</span></h1>
-      <p class="tagline">Every pull request gets a live, disposable environment — automatically.</p>
+      <p class="tagline">Every pull request gets its Docker Compose stack built on your own server, and a single PR comment with a live HTTPS link.</p>
 
       <div class="install-wrap" id="install">
         <div class="install-box">
-          <code id="install-command" data-command="git clone https://github.com/jkerketta/ephemeral.git && cd ephemeral && ./installer/install.sh"><span class="prompt">$ </span>git clone https://github.com/jkerketta/ephemeral.git &amp;&amp; cd ephemeral &amp;&amp; ./installer/install.sh</code>
+          <code id="install-command" data-command="git clone --branch v0.1.0 https://github.com/jkerketta/ephemeral &amp;&amp; cd ephemeral &amp;&amp; ./installer/install.sh"><span class="prompt">$ </span>git clone --branch v0.1.0 https://github.com/jkerketta/ephemeral &amp;&amp; cd ephemeral &amp;&amp; ./installer/install.sh</code>
           <button class="copy-btn" id="copy-button" type="button" aria-label="Copy install command">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="9" y="9" width="13" height="13" rx="2"/>
@@ -304,7 +306,7 @@
             <span id="copy-label">Copy</span>
           </button>
         </div>
-        <p class="install-note">Requires Docker Desktop (macOS) or Docker Engine (Linux). Read the installer before running it — that's good practice.</p>
+        <p class="install-note">Run it on a dedicated Linux x86_64 VM with Docker Engine 24+ and Compose 2.24+. The backend controls the Docker socket and runs PR code, so read the <a href="https://github.com/jkerketta/ephemeral/blob/main/docs/SECURITY-MODEL.md">security model</a> first. macOS and Windows (Docker Desktop) are best effort, without the network isolation guarantee.</p>
       </div>
     </div>
   </header>
@@ -322,7 +324,7 @@
             </svg>
           </div>
           <h3>Auto previews per PR</h3>
-          <p>A webhook fires on every pull request. Ephemeral builds the branch, spins up an isolated container, and routes it to a unique URL — no manual steps, no waiting for a shared staging slot.</p>
+          <p>A GitHub App webhook fires on every pull request. Ephemeral builds the repo's Compose stack (or its Dockerfile), routes the web service to a unique URL, and keeps one PR comment up to date. Pushes rebuild it; a failed build keeps the last good version.</p>
         </div>
         <div class="card">
           <div class="icon" aria-hidden="true">
@@ -330,8 +332,8 @@
               <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/>
             </svg>
           </div>
-          <h3>Zero cloud dependency</h3>
-          <p>Runs entirely on your own hardware with Docker and Traefik. Your code, database seeds, and secrets never leave your network — and there's no per-preview bill at the end of the month.</p>
+          <h3>Runs on your server</h3>
+          <p>Builds and previews run on your own host with Docker and Traefik, reachable through a Cloudflare Tunnel, Let's Encrypt or your LAN. Each preview gets its own network and is firewalled from your LAN, the host and cloud metadata. No per-seat or per-preview bill.</p>
         </div>
         <div class="card">
           <div class="icon" aria-hidden="true">
@@ -343,7 +345,7 @@
             </svg>
           </div>
           <h3>Auto teardown</h3>
-          <p>Merged or closed? The environment is destroyed and its resources reclaimed the moment it's no longer needed. Nothing lingers, nothing rots, nothing accumulates surprise costs.</p>
+          <p>Closing or merging the PR removes its containers, volumes, networks and images. Idle previews expire after a week, and a reconciler cleans up anything left behind by a crash or reboot.</p>
         </div>
       </div>
     </div>
@@ -361,7 +363,7 @@
         <div class="step">
           <div class="glyph" aria-hidden="true">📦</div>
           <h4>Build</h4>
-          <p>PR branch is built into a tagged image</p>
+          <p>The PR's Compose stack is built on your server</p>
         </div>
         <div class="step">
           <div class="glyph" aria-hidden="true">🧭</div>
@@ -371,7 +373,7 @@
         <div class="step">
           <div class="glyph" aria-hidden="true">💬</div>
           <h4>Comment</h4>
-          <p>The preview link lands on the PR</p>
+          <p>One sticky PR comment: Building, then Ready with the link</p>
         </div>
         <div class="step">
           <div class="glyph" aria-hidden="true">🧹</div>
@@ -384,7 +386,7 @@
 
   <footer>
     <div class="container">
-      <p>Ephemeral is a private, self-hosted project.</p>
+      <p>Ephemeral is open source under the Apache-2.0 license, maintained on a best-effort basis.</p>
       <p><a href="https://github.com/jkerketta/ephemeral">github.com/jkerketta/ephemeral</a></p>
     </div>
   </footer>

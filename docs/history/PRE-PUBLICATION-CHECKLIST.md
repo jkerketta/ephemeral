@@ -1,3 +1,5 @@
+> **Superseded** by `plans/2026-11-26-public-launch-prd.md` (the v0.1.0 launch PRD); kept for history only.
+
 # Pre-Publication Checklist
 
 Gate for the day the Ephemeral repository goes from private to public. Nothing
@@ -5,7 +7,7 @@ here blocks development today; every item must be checked off before the repo
 visibility flips or the install one-liner is published anywhere.
 
 > **Audit status.** A narrow adversarial security review of v1.0.0 ran in
-> the operator workspace (not vendored into the repo). Headline findings and
+> a separate workspace (the report is not vendored into the repo). Headline findings and
 > their resolution:
 >
 > - **CRITICAL-1 — blank `GITHUB_WEBHOOK_SECRET` accepted forged
@@ -195,7 +197,7 @@ No LICENSE file exists today ("private project" note in README). Choose
 
 - [ ] Full local validation suite green (VALIDATION §1–§2).
 - [ ] Live-host validation green on the release candidate
-      ([OPERATOR-RUNBOOK](./OPERATOR-RUNBOOK.md) end-to-end incl.
+      ([OPERATOR-RUNBOOK](../OPERATOR-RUNBOOK.md) end-to-end incl.
       `smoke-check.sh --with-preview`).
 - [ ] Publication PR merged; repo visibility flipped; landing page and README
       one-liner verified from a clean machine outside the dev network.

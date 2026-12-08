@@ -3,9 +3,11 @@
 Every preview is a Compose project: the PR head is fetched from the base
 repo (``refs/pull/<n>/head``), the compose file (or one synthesized for a
 bare Dockerfile) is policed twice (raw YAML, then the normalized model),
-a generated override file adds ownership labels, limits, hardening and
-Traefik routing, then ``build`` → ``up --wait`` → HTTP readiness probe.
-Also: teardown helpers, label sweeps and the stale-image sweep.
+a generated override file adds ownership labels, limits, hardening,
+project-scoped ``eph*`` networks and Traefik routing, then ``build`` →
+``up --wait`` → Traefik joins the preview's edge network → HTTP readiness
+probe. Also: the egress-guard probe, teardown helpers (Traefik detach
+first), label sweeps and the stale-image sweep.
 """
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ import posixpath
 import re
 import shutil
 import subprocess
+import threading
 import time
-from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -39,20 +43,68 @@ from app.models import PreviewEnvironment
 
 logger = logging.getLogger(__name__)
 
-# Shared proxy network: previews attach here so Traefik (also on this
-# network) can route them. The name must match the explicit ``name:`` in
-# the root docker-compose.yml and providers.docker.network in
-# the Traefik command in docker-compose.yml — Compose would otherwise create a per-project
-# prefixed network Traefik has no interface on.
+# Shared proxy network: Traefik, the backend and cloudflared only. The
+# name must match the explicit ``name:`` in the root docker-compose.yml
+# and providers.docker.network in the Traefik command there (the default
+# network for the backend's own router). Previews NEVER join it (W2.1):
+# each preview's web service sits on its own edge network
+# (``edge_network(project)``) and the backend connects Traefik to that.
 NETWORK_NAME = "ephemeral-proxy"
 # Control-plane network: the backend container and Postgres only.
-# Preview containers are never attached to it: the override only adds
-# the proxy network and the policy rejects non-project-local networks.
+# Preview containers are never attached to it: the override only names
+# project-local networks and the policy rejects every other network.
 CONTROL_NETWORK_NAME = "ephemeral-control"
-# Image repo-name prefixes owned by this service: per-SHA single-image
-# builds (ephemeral-preview:<sha>) and compose-built stack images
-# (<project>-<service> where project = ephemeral-pr-<n>-<repo>). Only
-# these are ever force-deleted by the stale sweep.
+# Networks Traefik must never be detached from by preview cleanup.
+_RESERVED_NETWORKS = frozenset({NETWORK_NAME, CONTROL_NETWORK_NAME})
+# Linux bridge ifname for every preview network: "eph" + 12 hex = 15
+# chars (IFNAMSIZ - 1). The host egress guard matches interfaces ``eph+``.
+BRIDGE_NAME_OPT = "com.docker.network.bridge.name"
+BRIDGE_PREFIX = "eph"
+
+
+def edge_network(project: str) -> str:
+    """The preview's edge network: its project ``default`` network, the
+    one Traefik is connected to (contract C2)."""
+    return f"{project}_default"
+
+
+def bridge_ifname(network_name: str) -> str:
+    """Host bridge interface name for a preview network (contract C1)."""
+    digest = hashlib.sha1(  # noqa: S324 - naming hash, not security
+        network_name.encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{BRIDGE_PREFIX}{digest}"
+
+
+# Isolated builders (H3): per-repo docker-container buildx builders on a
+# guarded bridge ("ephbuild0" matches the guard's ``eph+``), so every
+# build-time fetch, FROM pull and RUN step leaves through the guard and
+# FROM never resolves from the daemon's local image store.
+BUILD_NETWORK = "ephemeral-build"
+BUILD_BRIDGE = "ephbuild0"
+BUILDER_PREFIX = "ephemeral-b-"
+# buildx names a docker-container node's container buildx_buildkit_<node>,
+# node = <builder>0.
+BUILDX_CONTAINER_PREFIX = "buildx_buildkit_"
+BUILDX_TIMEOUT = 300
+_BUILDER_LOCK = threading.Lock()
+
+
+def builder_name(repo_full_name: str) -> str:
+    """``ephemeral-b-<preview_scope(repo)>``: one builder per repo."""
+    from app.services.github import preview_scope
+
+    return f"{BUILDER_PREFIX}{preview_scope(repo_full_name.strip().lower())}"
+
+
+def builder_container_name(name: str) -> str:
+    return f"{BUILDX_CONTAINER_PREFIX}{name}0"
+
+# Image repo-name prefixes owned by this service: compose-built stack
+# images (<project>-<service>, project = ephemeral-pr-<n>-<scope>; the
+# override forces that name on every built service) and images left by
+# pre-V2 per-SHA builds (ephemeral-preview:<sha>). Only these are ever
+# force-deleted by the stale sweep.
 _SWEEPABLE_IMAGE_PREFIXES = ("ephemeral-preview:", "ephemeral-pr-")
 
 # Dedicated bounded pool for docker/git blocking work. Using the loop's
@@ -219,19 +271,25 @@ SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "GIT_TERMINAL_PROMPT",
     }
 )
+# Added (only) to compose build calls: selects the per-repo isolated
+# buildx builder (H3).
+BUILDER_ENV_KEY = "BUILDX_BUILDER"
 _URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
 
 
-def _subprocess_env(settings: Settings) -> dict[str, str]:
+def _subprocess_env(
+    settings: Settings, *, builder: str | None = None
+) -> dict[str, str]:
     """Return the complete environment for compose/git subprocesses.
 
-    Only the keys in ``SUBPROCESS_ENV_KEYS``; nothing from the backend's
-    own environment leaks through except ``PATH``.
+    Only the keys in ``SUBPROCESS_ENV_KEYS`` (plus ``BUILDX_BUILDER`` when
+    ``builder`` is given); nothing from the backend's own environment
+    leaks through except ``PATH``.
     """
     home = Path(_SUBPROCESS_HOME)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     _link_cli_plugins(home)
-    return {
+    env = {
         "PATH": os.environ.get("PATH") or _DEFAULT_PATH,
         "HOME": str(home),
         "DOCKER_HOST": settings.docker_host,
@@ -239,6 +297,9 @@ def _subprocess_env(settings: Settings) -> dict[str, str]:
         "COMPOSE_BAKE": "false",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    if builder:
+        env[BUILDER_ENV_KEY] = builder
+    return env
 
 
 # --- Disk guard (C3) --------------------------------------------------------
@@ -281,6 +342,88 @@ def disk_guard_reason(settings: Settings) -> str | None:
     return None
 
 
+# --- Egress guard gate (W2.3, contract C3) ----------------------------------
+
+GUARD_CACHE_SECONDS = 5.0
+GUARD_CHECK_TIMEOUT = 3.0
+
+
+@dataclass(frozen=True)
+class GuardStatus:
+    """Egress guard state: ``active`` only when running AND healthy."""
+
+    active: bool
+    detail: str
+
+
+# (docker_host, container) -> (monotonic expiry, status)
+_guard_cache: dict[tuple[str, str], tuple[float, GuardStatus]] = {}
+
+
+def reset_guard_cache() -> None:
+    """Forget cached guard probes (tests, and after operator changes)."""
+    _guard_cache.clear()
+
+
+def inspect_egress_guard(settings: Settings) -> GuardStatus:
+    """Inspect the guard container. Blocking; never raises.
+
+    Any Docker API failure is "inactive" (fail closed).
+    """
+    name = settings.guard_container
+    try:
+        client = docker.DockerClient(
+            base_url=settings.docker_host, timeout=int(GUARD_CHECK_TIMEOUT)
+        )
+        try:
+            attrs = client.containers.get(name).attrs or {}
+        finally:
+            client.close()
+    except NotFound:
+        return GuardStatus(False, f"container '{name}' not found")
+    except Exception as exc:  # noqa: BLE001 - fail closed on any API error
+        return GuardStatus(False, f"Docker API error ({type(exc).__name__})")
+    state = attrs.get("State") or {}
+    status = str(state.get("Status") or "unknown")
+    if status != "running":
+        return GuardStatus(False, f"container '{name}' is {status}")
+    health = (state.get("Health") or {}).get("Status")
+    if health != "healthy":
+        return GuardStatus(
+            False, f"container '{name}' health is {health or 'not reported'}"
+        )
+    return GuardStatus(True, f"container '{name}' is running and healthy")
+
+
+async def egress_guard_status(settings: Settings | None = None) -> GuardStatus:
+    """Cached (≤ ``GUARD_CACHE_SECONDS``), time-bounded guard probe.
+
+    Runs on the default thread pool, not the docker executor, so /health
+    and the gate never queue behind long builds.
+    """
+    settings = settings or get_settings()
+    key = (settings.docker_host, settings.guard_container)
+    now = time.monotonic()
+    cached = _guard_cache.get(key)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        status = await asyncio.wait_for(
+            asyncio.to_thread(inspect_egress_guard, settings), GUARD_CHECK_TIMEOUT
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        status = GuardStatus(False, "Docker API timeout")
+    _guard_cache[key] = (time.monotonic() + GUARD_CACHE_SECONDS, status)
+    return status
+
+
+def egress_guard_label(status: GuardStatus, settings: Settings) -> str:
+    """``/health`` value: active | inactive | unguarded (C4)."""
+    if status.active:
+        return "active"
+    return "unguarded" if settings.allow_unguarded else "inactive"
+
+
 def _link_cli_plugins(home: Path) -> None:
     """Expose only the real user's docker CLI plugins in the isolated HOME.
 
@@ -319,6 +462,11 @@ class DockerServiceError(Exception):
     def __init__(self, message: str = "", *, output: bytes | str | None = None) -> None:
         super().__init__(message)
         self.output = output
+
+
+class LabelPolicyError(DockerServiceError):
+    """An image or container carries traefik/ephemeral labels the server
+    did not set (H1)."""
 
 
 # --- Compose privilege filter (CRITICAL-2, S2, S3) --------------------------
@@ -368,6 +516,9 @@ _FORBIDDEN_SERVICE_KEYS: dict[str, str] = {
     "device_cgroup_rules": "device access is not allowed",
     "gpus": "device access is not allowed",
     "external_links": "linking containers outside the stack is not allowed",
+    # Compose reads the file while normalizing (before pass 2 runs), so
+    # it is refused here, before `docker compose config` (L2).
+    "label_file": "label files are read from the host and are not allowed",
 }
 _FORBIDDEN_BUILD_KEYS: tuple[str, ...] = (
     "additional_contexts",
@@ -858,7 +1009,99 @@ _ALLOWED_VOLUME_KEYS = frozenset({"name", "driver", "external", "labels"})
 # server-owned (ownership/teardown) and ``traefik.*`` would let a PR route
 # another tenant's hostname to its own container.
 _USER_EPHEMERAL_LABELS = frozenset({WEB_LABEL_KEY, HARDEN_LABEL_KEY, "ephemeral.port"})
+_DOCKER_HUB_REGISTRIES = frozenset(
+    {"docker.io", "index.docker.io", "registry-1.docker.io"}
+)
+# Image references a preview may never use (C1/H2), matched against the
+# normalized repository path (Docker Hub registry and ``library/``
+# stripped, tag/digest dropped, lowercased): local-only images of this
+# server (other previews' ``ephemeral-pr-*`` builds, the e2e backend) and
+# the infrastructure images that run with the Docker socket or own the
+# routing table. The configured ``EPHEMERAL_IMAGE`` is added at runtime.
+RESERVED_IMAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^ephemeral-"),
+    re.compile(r"^ghcr\.io/[^/]+/ephemeral-backend$"),
+    re.compile(r"^traefik"),
+    re.compile(r"^cloudflare/cloudflared"),
+)
+_IP_LITERAL_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:.]+\])$")
+_REF_COMPONENT_INVALID_RE = re.compile(r"[^a-z0-9._-]")
 _MAX_SHM_BYTES = 256 * 1024 * 1024
+
+
+def _split_image_ref(ref: str) -> tuple[str, str]:
+    """``(registry, normalized_path)`` for an image reference.
+
+    The registry is "" for Docker Hub; the path drops tag, digest and the
+    implicit ``library/`` namespace, so ``docker.io/library/traefik:v3``
+    and ``traefik`` compare equal. A non-Hub registry stays in the path.
+    """
+    text = str(ref).strip().lower().split("@", 1)[0]
+    head, sep, tail = text.rpartition("/")
+    text = f"{head}{sep}{tail.split(':', 1)[0]}"
+    registry = ""
+    first, _, rest = text.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        registry, text = first, rest
+    if registry in _DOCKER_HUB_REGISTRIES:
+        registry = ""
+    if not registry and text.startswith("library/"):
+        text = text[len("library/"):]
+    return registry, (f"{registry}/{text}" if registry else text)
+
+
+def image_ref_violation(ref: Any, settings: Settings | None = None) -> str | None:
+    """Why ``ref`` may not be used by a preview service, or None."""
+    settings = settings or get_settings()
+    registry, path = _split_image_ref(str(ref))
+    host = registry
+    if host and not host.startswith("["):
+        host = host.rsplit(":", 1)[0]
+    elif host:
+        host = host.split("]", 1)[0] + "]"
+    if host == "localhost" or (host and _IP_LITERAL_RE.match(host)):
+        return (
+            f"image {ref!r} names a local or IP-literal registry (the daemon "
+            "pulls from the host network)"
+        )
+    reserved = list(RESERVED_IMAGE_PATTERNS)
+    configured = (settings.backend_image or "").strip()
+    if configured:
+        reserved.append(re.compile(f"^{re.escape(_split_image_ref(configured)[1])}$"))
+    if any(pattern.search(path) for pattern in reserved):
+        return (
+            f"image {ref!r} is reserved (local preview images and Ephemeral's "
+            "own infrastructure images cannot be used or overwritten)"
+        )
+    return None
+
+
+def built_image_name(project: str, service: str) -> str:
+    """The image name the override forces on a built service (C1).
+
+    ``<project>-<service>``, lowercased into a valid reference component;
+    a service name that needed rewriting gets a hash suffix so distinct
+    services never share a tag.
+    """
+    raw = str(service)
+    slug = _REF_COMPONENT_INVALID_RE.sub("-", raw.lower())
+    slug = re.sub(r"[._-]{2,}", "-", slug).strip("._-")
+    if slug != raw or not slug:
+        digest = hashlib.sha1(  # noqa: S324 - naming hash, not security
+            raw.encode("utf-8")
+        ).hexdigest()[:6]
+        slug = f"{slug}-{digest}" if slug else digest
+    return f"{project.lower()}-{slug}"
+
+
+def reserved_label(key: Any) -> bool:
+    """``traefik.*``, server-owned ``ephemeral.*`` or ``com.docker.compose.*``."""
+    lowered = str(key).strip().lower()
+    return (
+        lowered.startswith("traefik.")
+        or lowered.startswith("com.docker.compose.")
+        or (lowered.startswith("ephemeral.") and lowered not in _USER_EPHEMERAL_LABELS)
+    )
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*$", re.IGNORECASE)
 _SIZE_UNITS = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
 
@@ -976,6 +1219,12 @@ def _build_normalized_violations(
             violations.append(
                 f"{where}: build dockerfile {dockerfile!r} is outside the checkout"
             )
+    build_labels = build.get("labels") or {}
+    if isinstance(build_labels, list):
+        build_labels = {str(item).split("=", 1)[0]: "" for item in build_labels}
+    for key in build_labels if isinstance(build_labels, dict) else []:
+        if reserved_label(key):
+            violations.append(f"{where}: build label {key!r} is reserved")
     for ref in build.get("cache_from") or []:
         text = str(ref).strip().lower()
         if text.startswith("type=") and not text.startswith("type=registry"):
@@ -1050,11 +1299,20 @@ def _service_normalized_violations(
             violations.append(f"{where}: env_file {path!r} is outside the checkout")
 
     for key in _service_labels(service):
-        lowered = str(key).strip().lower()
-        if lowered.startswith("traefik.") or (
-            lowered.startswith("ephemeral.") and lowered not in _USER_EPHEMERAL_LABELS
-        ) or lowered.startswith("com.docker.compose."):
+        if reserved_label(key):
             violations.append(f"{where}: label {key!r} is reserved")
+
+    image = service.get("image")
+    project = str(model.get("name") or "")
+    # A built service's default name (<project>-<service>) is fine: the
+    # override forces its own name on built services anyway.
+    own_names = {f"{project}-{name}".lower(), built_image_name(project, name)}
+    if image is not None and not (
+        service.get("build") is not None and str(image).strip().lower() in own_names
+    ):
+        reason = image_ref_violation(image, settings)
+        if reason:
+            violations.append(f"{where}: {reason}")
 
     shm = service.get("shm_size")
     if shm is not None:
@@ -1233,6 +1491,128 @@ def _limit_values(service: dict[str, Any], settings: Settings) -> dict[str, str]
     return {"memory": memory, "cpus": cpus, "pids": str(int(pids))}
 
 
+def _override_labels(
+    model: dict[str, Any],
+    *,
+    settings: Settings,
+    repo_full_name: str,
+    pr_number: int,
+    sha: str,
+    preview_id: str,
+    router: str,
+    hostname: str,
+    project: str,
+) -> dict[str, dict[str, str]]:
+    """Per-service labels the override sets, as written in the YAML
+    (``$`` doubled for Compose interpolation)."""
+    from app.services.ingress import router_labels
+
+    services = model.get("services") or {}
+    web = web_service_name(model)
+    ownership = {
+        "ephemeral.managed": "true",
+        "ephemeral.repo": repo_full_name.strip().lower(),
+        "ephemeral.pr": str(pr_number),
+        "ephemeral.sha": sha,
+        "ephemeral.preview_id": preview_id or "",
+    }
+    out: dict[str, dict[str, str]] = {}
+    for name in sorted(services, key=str):
+        service = services[name] if isinstance(services[name], dict) else {}
+        labels = {k: _compose_literal(v) for k, v in ownership.items()}
+        if str(name) == web:
+            port = resolve_web_port(service, settings.default_port)
+            labels.update(
+                {
+                    "ephemeral.preview": "true",
+                    WEB_LABEL_KEY: WEB_LABEL_VALUE,
+                    # router_labels already escapes "$" where needed.
+                    **router_labels(
+                        router,
+                        hostname,
+                        port,
+                        settings,
+                        network=_compose_literal(edge_network(project)),
+                    ),
+                }
+            )
+        else:
+            # Never routable, whatever the image or build labels say (H1).
+            labels["traefik.enable"] = "false"
+        out[str(name)] = labels
+    return out
+
+
+def expected_container_labels(
+    model: dict[str, Any],
+    *,
+    settings: Settings,
+    repo_full_name: str,
+    pr_number: int,
+    sha: str,
+    preview_id: str,
+    router: str,
+    hostname: str,
+    project: str,
+) -> dict[str, dict[str, str]]:
+    """Server labels every container of the project must carry, with the
+    values Docker reports after Compose interpolation (H1)."""
+    labels = _override_labels(
+        model,
+        settings=settings,
+        repo_full_name=repo_full_name,
+        pr_number=pr_number,
+        sha=sha,
+        preview_id=preview_id,
+        router=router,
+        hostname=hostname,
+        project=project,
+    )
+    return {
+        service: {k: v.replace("$$", "$") for k, v in values.items()}
+        for service, values in labels.items()
+    }
+
+
+def label_policy_violations(
+    service: str, labels: dict[str, Any], expected: dict[str, str]
+) -> list[str]:
+    """Violations of the routing/ownership label contract (H1).
+
+    ``labels`` are a container's effective labels (image labels from the
+    Dockerfile, ``build.labels`` and base images, overlaid by Compose's).
+    Every ``traefik.*`` / ``ephemeral.*`` key must be one the server set,
+    with the server's value; the only exceptions are the PR-owned
+    ``ephemeral.harden`` / ``ephemeral.port`` and a non-``true``
+    ``ephemeral.web`` on a sidecar. Every server label must be present.
+    """
+    where = f"service '{service}'"
+    violations: list[str] = []
+    for key, value in sorted((str(k), str(v)) for k, v in (labels or {}).items()):
+        lowered = key.strip().lower()
+        if not lowered.startswith(("traefik.", "ephemeral.")):
+            continue
+        if key in expected:
+            if value != expected[key]:
+                violations.append(
+                    f"{where}: label {key!r} does not carry the server's value"
+                )
+            continue
+        if lowered in _USER_EPHEMERAL_LABELS and key == lowered and not (
+            lowered == WEB_LABEL_KEY and value.strip().lower() == WEB_LABEL_VALUE
+        ):
+            continue
+        violations.append(
+            f"{where}: label {key!r} is reserved (set by the image, its base "
+            "image or build.labels; only Ephemeral may set traefik.* and "
+            "ephemeral.* labels)"
+        )
+    for key in sorted(expected):
+        if key not in (labels or {}):
+            violations.append(f"{where}: server label {key!r} is missing")
+    return violations
+
+
 def render_override(
     model: dict[str, Any],
     *,
@@ -1243,38 +1623,45 @@ def render_override(
     preview_id: str,
     router: str,
     hostname: str,
+    project: str | None = None,
+    is_fork: bool = True,
 ) -> str:
     """Render the generated override file (plan §1.8) as YAML text.
 
     Written by hand so the Compose ``!reset`` tag is emitted for
     ``ports`` (Compose ≥ 2.24). Every service gets ownership labels,
     resource limits, ``cap_drop: [ALL]``, ``no-new-privileges``, no host
-    ports and a restart policy; the web service additionally gets the
-    Traefik router labels, the proxy network and (unless the repo is on
-    the harden opt-out allowlist AND sets ``ephemeral.harden=false``)
-    ``read_only`` + a ``/tmp`` tmpfs.
-    """
-    from app.services.ingress import router_labels
+    ports and a restart policy. A built service gets the forced image
+    name ``<project>-<service>`` (C1) and ``pull_policy: never`` (it was
+    just built); any other service gets ``pull_policy: always``, so a
+    locally planted image is never run (C1/H2). Sidecars get
+    ``traefik.enable=false``; the web service gets the Traefik router
+    labels, its project's ``default`` (edge) network and (unless the repo
+    is on the harden opt-out allowlist, the PR is not from a fork, AND
+    it sets ``ephemeral.harden=false``) ``read_only`` + a ``/tmp`` tmpfs.
+    ``is_fork`` defaults to True: unknown origin is never trusted (H4).
 
+    Every network of the project (``default`` included) is forced to an
+    explicit project-scoped ``name: <project>_<key>``, ``external: false``
+    and an ``eph<hash12>`` bridge name (contract C1): the override is the
+    last compose file, so these values win over anything the PR set.
+    ``project`` defaults to the normalized model's ``name``.
+    """
+    project = project or str(model.get("name") or "")
+    if not project:
+        raise DockerServiceError("compose model has no project name")
     services = model.get("services") or {}
     web = web_service_name(model)
     web_service = services[web]
     if web_service.get("network_mode") is not None:
         raise DockerServiceError(
-            f"web service '{web}' cannot use network_mode: it must join the "
-            "proxy network"
+            f"web service '{web}' cannot use network_mode: it must join its "
+            "project's default (edge) network"
         )
     repo = repo_full_name.strip().lower()
-    ownership = {
-        "ephemeral.managed": "true",
-        "ephemeral.repo": repo,
-        "ephemeral.pr": str(pr_number),
-        "ephemeral.sha": sha,
-        "ephemeral.preview_id": preview_id or "",
-    }
     harden = True
     if _service_labels(web_service).get(HARDEN_LABEL_KEY, "").strip().lower() == "false":
-        if repo in settings.harden_optout_repos_set:
+        if repo in settings.harden_optout_repos_set and not is_fork:
             logger.info(
                 "Hardening relaxed for %s pr=%d (harden opt-out allowlist)",
                 repo, pr_number,
@@ -1282,29 +1669,37 @@ def render_override(
             harden = False
         else:
             logger.warning(
-                "Ignoring ephemeral.harden=false for %s pr=%d: repo is not on "
-                "EPHEMERAL_HARDEN_OPTOUT_REPOS",
+                "Ignoring ephemeral.harden=false for %s pr=%d: %s",
                 repo, pr_number,
+                "fork PRs never relax hardening" if is_fork
+                and repo in settings.harden_optout_repos_set
+                else "repo is not on EPHEMERAL_HARDEN_OPTOUT_REPOS",
             )
+    all_labels = _override_labels(
+        model,
+        settings=settings,
+        repo_full_name=repo_full_name,
+        pr_number=pr_number,
+        sha=sha,
+        preview_id=preview_id,
+        router=router,
+        hostname=hostname,
+        project=project,
+    )
 
     lines = ["# generated by ephemeral: never edit; one per (repo, pr)", "services:"]
-    uses_default = False
     for name in sorted(services, key=str):
         service = services[name] if isinstance(services[name], dict) else {}
-        labels = {k: _compose_literal(v) for k, v in ownership.items()}
+        labels = all_labels[str(name)]
         is_web = str(name) == web
-        if is_web:
-            port = resolve_web_port(service, settings.default_port)
-            labels.update(
-                {
-                    "ephemeral.preview": "true",
-                    WEB_LABEL_KEY: WEB_LABEL_VALUE,
-                    # router_labels already escapes "$" where needed.
-                    **router_labels(router, hostname, port, settings),
-                }
-            )
         limits = _limit_values(service, settings)
         lines.append(f"  {_yaml_str(name)}:")
+        if service.get("build") is not None:
+            image = _compose_literal(built_image_name(project, str(name)))
+            lines.append(f"    image: {_yaml_str(image)}")
+            lines.append('    pull_policy: "never"')
+        else:
+            lines.append('    pull_policy: "always"')
         lines.append("    labels:")
         lines.extend(f"      {_yaml_str(k)}: {_yaml_str(v)}" for k, v in labels.items())
         lines += [
@@ -1326,22 +1721,27 @@ def render_override(
             elif isinstance(declared, list) and declared:
                 nets = [str(n) for n in declared]
             else:
-                nets = ["default"]
-            if NETWORK_NAME not in nets:
-                nets.append(NETWORK_NAME)
-            uses_default = "default" in nets
+                nets = []
+            # The edge network is always joined: Traefik reaches the web
+            # service there and nowhere else (C2).
+            if "default" not in nets:
+                nets.append("default")
             lines.append(f"    networks: [{', '.join(_yaml_str(n) for n in nets)}]")
             if harden:
                 lines.append("    read_only: true")
                 lines.append('    tmpfs: ["/tmp:size=64m"]')
-    lines += [
-        "networks:",
-        f"  {_yaml_str(NETWORK_NAME)}:",
-        "    external: true",
-        f"    name: {_yaml_str(NETWORK_NAME)}",
-    ]
-    if uses_default:
-        lines.append('  "default": {}')
+    declared = model.get("networks")
+    keys = {str(k) for k in declared} if isinstance(declared, dict) else set()
+    lines.append("networks:")
+    for key in sorted(keys | {"default"}):
+        full = f"{project}_{key}"
+        lines += [
+            f"  {_yaml_str(key)}:",
+            f"    name: {_yaml_str(_compose_literal(full))}",
+            "    external: false",
+            "    driver_opts:",
+            f"      {_yaml_str(BRIDGE_NAME_OPT)}: {_yaml_str(bridge_ifname(full))}",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -1486,43 +1886,137 @@ class DockerService:
                 ) from exc
         return self._client
 
-    async def _ensure_network(self) -> None:
-        """Create the shared proxy network if it doesn't exist.
+    # --- Traefik ↔ per-preview edge network (W2.1, contract C2) ---------
 
-        In the compose deployment the network already exists (the root
-        docker-compose.yml declares it with the explicit name); this
-        covers host-run backends and standalone setups.
+    def _traefik_sync(self, client: Any) -> Any:
+        return client.containers.get(self._settings.traefik_container)
+
+    @staticmethod
+    def _attached_networks(container: Any) -> dict[str, Any]:
+        attrs = getattr(container, "attrs", None) or {}
+        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        return networks if isinstance(networks, dict) else {}
+
+    def _connect_traefik_sync(self, network: str) -> bool:
+        """Attach the Traefik container to ``network``. Runs in thread pool.
+
+        Idempotent: already attached (or Docker answering "already
+        exists") is success. Returns True when a new connection was made.
+        Raises DockerServiceError when Traefik or the network is missing
+        or the daemon refuses, so the preview is not reported ready.
         """
-        def _create() -> None:
+        if network in _RESERVED_NETWORKS:
+            raise DockerServiceError(f"refusing to manage reserved network '{network}'")
+        name = self._settings.traefik_container
+        try:
             client = self._get_client()
-            try:
-                try:
-                    client.networks.get(NETWORK_NAME)
-                    logger.debug("Network '%s' already exists", NETWORK_NAME)
-                except NotFound:
-                    client.networks.create(NETWORK_NAME, driver="bridge")
-                    logger.info("Created network '%s'", NETWORK_NAME)
-            except DockerException as exc:
-                raise DockerServiceError(
-                    f"Cannot ensure network '{NETWORK_NAME}': {exc}"
-                ) from exc
+            traefik = self._traefik_sync(client)
+            if network in self._attached_networks(traefik):
+                return False
+            client.api.connect_container_to_network(traefik.id, network)
+        except NotFound as exc:
+            raise DockerServiceError(
+                f"cannot connect Traefik container '{name}' to network "
+                f"'{network}': not found (check EPHEMERAL_TRAEFIK_CONTAINER)"
+            ) from exc
+        except DockerException as exc:
+            text = str(exc).lower()
+            if "already exists" in text or "already attached" in text:
+                return False
+            raise DockerServiceError(
+                f"cannot connect Traefik container '{name}' to network "
+                f"'{network}': {exc}"
+            ) from exc
+        logger.info("Connected Traefik (%s) to preview network %s", name, network)
+        return True
 
-        await asyncio.get_running_loop().run_in_executor(get_docker_executor(), _create)
+    async def connect_traefik(self, project: str) -> bool:
+        """Connect Traefik to ``project``'s edge network (after ``up``)."""
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._connect_traefik_sync, edge_network(project)
+        )
+
+    def _ensure_traefik_edges_sync(self, projects: list[str]) -> int:
+        """Re-attach Traefik to each project's edge network; best effort.
+
+        Recreating the Traefik container drops every connection the
+        backend made, so the reconciler calls this each pass. Returns the
+        number of new connections; failures are logged, never raised.
+        """
+        connected = 0
+        for project in sorted(set(projects)):
+            try:
+                if self._connect_traefik_sync(edge_network(project)):
+                    connected += 1
+            except DockerServiceError as exc:
+                logger.warning("Traefik edge re-attach skipped: %s", exc)
+        return connected
+
+    async def ensure_traefik_edges(self, projects: list[str]) -> int:
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._ensure_traefik_edges_sync, list(projects)
+        )
+
+    def _detach_traefik_sync(self, project: str) -> list[str]:
+        """Disconnect Traefik from every ``<project>_*`` network.
+
+        Must run before any ``compose down``/network removal: a foreign
+        endpoint makes the removal fail with "active endpoints". Best
+        effort: "not connected"/missing Traefik is fine and every daemon
+        error is logged, never raised. Returns the networks detached.
+        """
+        prefix = f"{project}_"
+        name = self._settings.traefik_container
+        try:
+            client = self._get_client()
+            traefik = self._traefik_sync(client)
+        except NotFound:
+            logger.debug("Traefik container '%s' not found; nothing to detach", name)
+            return []
+        except (DockerException, DockerServiceError) as exc:
+            logger.warning("Cannot inspect Traefik container '%s': %s", name, exc)
+            return []
+        detached: list[str] = []
+        for network in sorted(self._attached_networks(traefik)):
+            if not network.startswith(prefix) or network in _RESERVED_NETWORKS:
+                continue
+            try:
+                client.api.disconnect_container_from_network(
+                    traefik.id, network, force=True
+                )
+            except NotFound:
+                continue
+            except DockerException as exc:
+                if "not connected" in str(exc).lower():
+                    continue
+                logger.warning(
+                    "Could not disconnect Traefik from %s: %s", network, exc
+                )
+                continue
+            detached.append(network)
+        if detached:
+            logger.info("Disconnected Traefik from %s", ", ".join(detached))
+        return detached
+
+    async def detach_traefik(self, project: str) -> list[str]:
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._detach_traefik_sync, project
+        )
 
     # --- Docker Compose stack support (Phase 4) ---
 
     def _enforce_compose_privilege_policy(
-        self, compose_file: Path, repo_full_name: str | None
+        self,
+        compose_file: Path,
+        repo_full_name: str | None,
+        is_fork: bool = True,
     ) -> None:
         """Reject compose files declaring host-privileged constructs.
 
-        Fail-closed: an unparseable file or a repo that is not explicitly
-        trusted both end up filtered.
+        Fail-closed: an unparseable file, a repo that is not explicitly
+        trusted, and any fork PR (H4) all end up filtered.
         """
-        if repo_full_name and (
-            repo_full_name.strip().lower()
-            in self._settings.compose_trusted_repos_set
-        ):
+        if self._is_trusted(repo_full_name, is_fork):
             logger.info(
                 "Compose privilege filter skipped: %s is on the trusted "
                 "repo allowlist",
@@ -1575,7 +2069,11 @@ class DockerService:
         When ``compose_file`` is given it is passed explicitly via ``-f``;
         otherwise Compose falls back to the project metadata stored on the
         running containers' labels (used by teardown, which has no checkout).
+
+        Traefik is disconnected from the project's networks first (C2);
+        otherwise Compose cannot remove them ("active endpoints").
         """
+        self._detach_traefik_sync(project)
         down_cmd = ["docker", "compose", "-p", project]
         if compose_file is not None:
             down_cmd += ["-f", str(compose_file)]
@@ -1606,9 +2104,15 @@ class DockerService:
 
     # --- Unified compose pipeline (B2) ---------------------------------
 
-    def _is_trusted(self, repo_full_name: str | None) -> bool:
+    def _is_trusted(self, repo_full_name: str | None, is_fork: bool = True) -> bool:
+        """Compose privilege bypass: allowlisted repo AND a same-repo PR.
+
+        A fork PR's code is never trusted, even on an allowlisted base
+        repo (H4); an unknown origin (the default) counts as a fork.
+        """
         return bool(
-            repo_full_name
+            not is_fork
+            and repo_full_name
             and repo_full_name.strip().lower()
             in self._settings.compose_trusted_repos_set
         )
@@ -1627,7 +2131,13 @@ class DockerService:
         return cmd
 
     def _run_compose(
-        self, cmd: list[str], cwd: Path, timeout: int, what: str
+        self,
+        cmd: list[str],
+        cwd: Path,
+        timeout: int,
+        what: str,
+        *,
+        builder: str | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         """Run a compose subcommand with the minimal env; raise
         DockerServiceError carrying the raw output for the log tail."""
@@ -1638,7 +2148,7 @@ class DockerService:
                 check=True,
                 capture_output=True,
                 timeout=timeout,
-                env=_subprocess_env(self._settings),
+                env=_subprocess_env(self._settings, builder=builder),
             )
         except subprocess.TimeoutExpired as exc:
             raise DockerServiceError(
@@ -1685,19 +2195,31 @@ class DockerService:
         project: str,
         repo_full_name: str,
         env_file: Path | None = None,
+        is_fork: bool = True,
     ) -> tuple[Path, dict[str, Any]]:
         """Resolve + police the compose project. Runs in thread pool.
 
         Pass 1 (raw YAML) rejects ``include``/cross-file ``extends`` etc.
         before Compose resolves anything; pass 2 is the allowlist over the
-        normalized model. Trusted repos skip both. Exactly one service
-        must carry ``ephemeral.web=true`` either way.
+        normalized model. Trusted repos skip both, but only for same-repo
+        PRs (H4). Either way the project may define at most
+        ``EPHEMERAL_MAX_SERVICES`` services (L3) and exactly one service
+        must carry ``ephemeral.web=true``.
         """
         compose_file = resolve_compose_file(checkout, self._settings.default_port)
-        trusted = self._is_trusted(repo_full_name)
+        trusted = self._is_trusted(repo_full_name, is_fork)
         if not trusted:
-            self._enforce_compose_privilege_policy(compose_file, repo_full_name)
+            self._enforce_compose_privilege_policy(
+                compose_file, repo_full_name, is_fork
+            )
         model = self.normalize_compose(project, compose_file, checkout, env_file)
+        services = model.get("services")
+        cap = self._settings.max_services
+        if cap > 0 and isinstance(services, dict) and len(services) > cap:
+            raise DockerServiceError(
+                f"Compose project rejected: it defines {len(services)} services, "
+                f"more than this server allows (EPHEMERAL_MAX_SERVICES={cap})"
+            )
         if trusted:
             logger.info(
                 "Compose policy skipped: %s is on the trusted repo allowlist",
@@ -1721,24 +2243,271 @@ class DockerService:
         project: str,
         repo_full_name: str,
         env_file: Path | None = None,
+        *,
+        is_fork: bool = True,
     ) -> tuple[Path, dict[str, Any]]:
         return await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(),
-            self._prepare_compose_sync,
-            checkout,
-            project,
-            repo_full_name,
-            env_file,
+            partial(
+                self._prepare_compose_sync,
+                checkout,
+                project,
+                repo_full_name,
+                env_file,
+                is_fork,
+            ),
         )
 
+    # --- Isolated builders (H2/H3) -------------------------------------
+
+    def _ensure_build_network_sync(self) -> None:
+        """Create (or verify) the guarded ``ephemeral-build`` bridge.
+
+        Fails closed when a network of that name exists with another
+        bridge interface: builds there would bypass the ``eph+`` guard.
+        """
+        client = self._get_client()
+        try:
+            network = client.networks.get(BUILD_NETWORK)
+        except NotFound:
+            network = None
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot inspect network {BUILD_NETWORK}: {exc}") from exc
+        if network is None:
+            try:
+                client.networks.create(
+                    BUILD_NETWORK,
+                    driver="bridge",
+                    options={
+                        BRIDGE_NAME_OPT: BUILD_BRIDGE,
+                        # Builders of different repos cannot talk to each other.
+                        "com.docker.network.bridge.enable_icc": "false",
+                    },
+                    labels={"ephemeral.managed": "true"},
+                    check_duplicate=True,
+                )
+                logger.info("Created build network %s (%s)", BUILD_NETWORK, BUILD_BRIDGE)
+                return
+            except DockerException as exc:
+                if "already exists" not in str(exc).lower():
+                    raise DockerServiceError(
+                        f"cannot create build network {BUILD_NETWORK}: {exc}"
+                    ) from exc
+                network = client.networks.get(BUILD_NETWORK)
+        attrs = getattr(network, "attrs", None) or {}
+        options = attrs.get("Options") or {}
+        if (
+            attrs.get("Name") != BUILD_NETWORK
+            or attrs.get("Driver") != "bridge"
+            or options.get(BRIDGE_NAME_OPT) != BUILD_BRIDGE
+        ):
+            raise DockerServiceError(
+                f"network '{BUILD_NETWORK}' exists but is not the guarded "
+                f"'{BUILD_BRIDGE}' bridge; remove it (docker network rm "
+                f"{BUILD_NETWORK}) so Ephemeral can recreate it"
+            )
+
+    def _buildx(
+        self, args: list[str], what: str, *, check: bool = True
+    ) -> subprocess.CompletedProcess[bytes] | None:
+        """Run ``docker buildx <args>`` with the minimal env.
+
+        ``check=False`` returns None instead of raising on failure.
+        """
+        try:
+            return subprocess.run(
+                ["docker", "buildx", *args],
+                check=True,
+                capture_output=True,
+                timeout=BUILDX_TIMEOUT,
+                env=_subprocess_env(self._settings),
+            )
+        except subprocess.TimeoutExpired as exc:
+            if not check:
+                return None
+            raise DockerServiceError(f"{what} timed out after {BUILDX_TIMEOUT}s") from exc
+        except subprocess.CalledProcessError as exc:
+            if not check:
+                return None
+            raise DockerServiceError(
+                f"{what} failed: {_sanitize_process_output(exc.stderr)}",
+                output=(exc.stdout or b"") + (exc.stderr or b""),
+            ) from exc
+        except OSError as exc:
+            if not check:
+                return None
+            raise DockerServiceError(f"{what} could not run: {exc}") from exc
+
+    def _builder_container(self, name: str) -> Any | None:
+        try:
+            return self._get_client().containers.get(builder_container_name(name))
+        except NotFound:
+            return None
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot inspect builder {name}: {exc}") from exc
+
+    @staticmethod
+    def _builder_isolated(container: Any) -> bool:
+        """The builder container sits on the build network and nowhere else."""
+        attrs = getattr(container, "attrs", None) or {}
+        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+        mode = (attrs.get("HostConfig") or {}).get("NetworkMode")
+        return set(networks) == {BUILD_NETWORK} and mode == BUILD_NETWORK
+
+    def _remove_builder_sync(self, name: str) -> None:
+        """Remove a builder: buildx state, container and state volume."""
+        self._buildx(["rm", "--force", name], f"docker buildx rm {name}", check=False)
+        container_name = builder_container_name(name)
+        client = self._get_client()
+        try:
+            client.containers.get(container_name).remove(force=True, v=True)
+        except NotFound:
+            pass
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot remove builder {name}: {exc}") from exc
+        try:
+            client.volumes.get(f"{container_name}_state").remove(force=True)
+        except NotFound:
+            pass
+        except DockerException:
+            logger.warning("Could not remove the state volume of builder %s", name, exc_info=True)
+
+    def _builder_create_args(self, name: str) -> list[str]:
+        settings = self._settings
+        args = [
+            "create", "--name", name, "--driver", "docker-container",
+            "--driver-opt", f"network={BUILD_NETWORK}",
+            "--driver-opt", "default-load=true",
+        ]
+        if settings.buildkit_image.strip():
+            args += ["--driver-opt", f"image={settings.buildkit_image.strip()}"]
+        if settings.builder_memory.strip():
+            args += ["--driver-opt", f"memory={settings.builder_memory.strip()}"]
+        cpus = _as_float(settings.builder_cpus)
+        if cpus and cpus > 0:
+            args += [
+                "--driver-opt", "cpu-period=100000",
+                "--driver-opt", f"cpu-quota={int(cpus * 100000)}",
+            ]
+        return [*args, "--bootstrap"]
+
+    def _ensure_builder_sync(self, repo_full_name: str) -> str | None:
+        """The isolated builder for ``repo_full_name``, created on demand.
+
+        Returns its name, or None in ``EPHEMERAL_BUILDER=daemon`` mode.
+        Idempotent and restart-safe: buildx keeps builder state in the
+        backend's ephemeral HOME while the builder container outlives a
+        backend restart, so missing state is re-created with the same
+        name (bootstrap adopts the running container). A container that is
+        not on the build network alone is removed and re-created.
+        """
+        if self._settings.builder_mode == "daemon":
+            logger.warning(
+                "EPHEMERAL_BUILDER=daemon: building %s with the daemon's "
+                "embedded BuildKit; build-time fetches are NOT filtered by "
+                "the egress guard and build caches are shared across repos",
+                repo_full_name,
+            )
+            return None
+        name = builder_name(repo_full_name)
+        with _BUILDER_LOCK:
+            self._ensure_build_network_sync()
+            container = self._builder_container(name)
+            if container is not None and not self._builder_isolated(container):
+                logger.warning(
+                    "Builder %s is not isolated on %s; re-creating it",
+                    name, BUILD_NETWORK,
+                )
+                self._remove_builder_sync(name)
+                container = None
+            known = self._buildx(
+                ["inspect", name], f"docker buildx inspect {name}", check=False
+            ) is not None
+            if not known:
+                self._buildx(self._builder_create_args(name), f"docker buildx create {name}")
+                logger.info("Builder %s ready on %s", name, BUILD_NETWORK)
+            elif container is None:
+                self._buildx(
+                    ["inspect", "--bootstrap", name], f"docker buildx bootstrap {name}"
+                )
+            container = self._builder_container(name)
+            if container is None or not self._builder_isolated(container):
+                raise DockerServiceError(
+                    f"builder {name} is not running on the guarded {BUILD_NETWORK} "
+                    "network; preview not built"
+                )
+        return name
+
+    async def ensure_builder(self, repo_full_name: str) -> str | None:
+        """See ``_ensure_builder_sync``."""
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._ensure_builder_sync, repo_full_name
+        )
+
+    def _gc_builders_sync(self, live_repos: set[str], keep_gb: float) -> list[str]:
+        """Remove builders whose repo has no live preview; prune the rest.
+
+        ``live_repos`` are lowercase ``owner/repo`` names with containers,
+        building/running rows or queued jobs. Returns removed builder names.
+        """
+        live = {builder_name(repo) for repo in live_repos}
+        client = self._get_client()
+        try:
+            containers = client.containers.list(
+                all=True, filters={"name": f"{BUILDX_CONTAINER_PREFIX}{BUILDER_PREFIX}"}
+            )
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot list builders: {exc}") from exc
+        removed: list[str] = []
+        with _BUILDER_LOCK:
+            for container in containers:
+                cname = str(getattr(container, "name", "") or "")
+                if not (
+                    cname.startswith(BUILDX_CONTAINER_PREFIX + BUILDER_PREFIX)
+                    and cname.endswith("0")
+                ):
+                    continue
+                name = cname[len(BUILDX_CONTAINER_PREFIX):-1]
+                if name in live:
+                    try:
+                        container.exec_run(
+                            ["buildctl", "prune", "--keep-storage", str(int(keep_gb * 1024))]
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort prune
+                        logger.warning("Build cache prune failed for %s", name, exc_info=True)
+                    continue
+                try:
+                    self._remove_builder_sync(name)
+                except DockerServiceError:
+                    logger.warning("Could not remove idle builder %s", name, exc_info=True)
+                    continue
+                removed.append(name)
+                logger.info("Removed idle builder %s", name)
+        return removed
+
+    async def gc_builders(self, live_repos: set[str], keep_gb: float) -> list[str]:
+        """See ``_gc_builders_sync``."""
+        return await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(), self._gc_builders_sync, set(live_repos), keep_gb
+        )
+
+    # --- build / stage / up ---------------------------------------------
+
     def _compose_build_sync(
-        self, project: str, files: list[Path], cwd: Path, env_file: Path | None
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None,
+        builder: str | None = None,
     ) -> None:
+        cmd = [*self._compose_cmd(project, files, env_file), "build", "--pull"]
+        if builder:
+            # Explicit flag AND env: a compose that ignored either would
+            # fail loudly instead of silently using the daemon builder.
+            cmd += ["--builder", builder]
         self._run_compose(
-            [*self._compose_cmd(project, files, env_file), "build"],
-            cwd,
-            COMPOSE_BUILD_TIMEOUT,
-            "docker compose build",
+            cmd, cwd, COMPOSE_BUILD_TIMEOUT, "docker compose build", builder=builder
         )
 
     async def compose_build(
@@ -1747,26 +2516,157 @@ class DockerService:
         files: list[Path],
         cwd: Path,
         env_file: Path | None = None,
+        builder: str | None = None,
     ) -> None:
-        """Build every service image. A failure leaves running containers
-        of the previous good build untouched (R9)."""
+        """Build every service image (``--pull``, on ``builder`` when set).
+        A failure leaves running containers of the previous good build
+        untouched (R9)."""
         await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(),
-            self._compose_build_sync,
-            project,
-            files,
-            cwd,
-            env_file,
+            partial(self._compose_build_sync, project, files, cwd, env_file, builder),
         )
 
-    def _compose_up_sync(
-        self, project: str, files: list[Path], cwd: Path, env_file: Path | None
+    def _image_labels_sync(self, ref: str) -> dict[str, str]:
+        try:
+            image = self._get_client().images.get(ref)
+        except NotFound as exc:
+            raise DockerServiceError(f"image {ref!r} is not available") from exc
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot inspect image {ref!r}: {exc}") from exc
+        config = (getattr(image, "attrs", None) or {}).get("Config") or {}
+        return {str(k): str(v) for k, v in (config.get("Labels") or {}).items()}
+
+    def _compose_stage_sync(
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None,
+        model: dict[str, Any],
+        expected: dict[str, dict[str, str]],
     ) -> None:
+        """Pull non-built images, then vet every image's labels (H1).
+
+        Runs before any container is touched, so a refused revision
+        leaves the previous preview serving.
+        """
+        services = model.get("services") or {}
+        if any(
+            isinstance(s, dict) and s.get("build") is None for s in services.values()
+        ):
+            self._run_compose(
+                [*self._compose_cmd(project, files, env_file), "pull", "--ignore-buildable"],
+                cwd,
+                COMPOSE_TIMEOUT,
+                "docker compose pull",
+            )
+        violations: list[str] = []
+        for name in sorted(services, key=str):
+            service = services[name] if isinstance(services[name], dict) else {}
+            ref = (
+                built_image_name(project, str(name))
+                if service.get("build") is not None
+                else str(service.get("image") or "")
+            )
+            if not ref:
+                raise DockerServiceError(f"service '{name}' has neither build nor image")
+            effective = {
+                **self._image_labels_sync(ref),
+                **_service_labels(service),
+                **expected.get(str(name), {}),
+            }
+            violations += label_policy_violations(
+                str(name), effective, expected.get(str(name), {})
+            )
+        if violations:
+            raise LabelPolicyError(
+                "preview refused by the label policy: " + "; ".join(violations)
+            )
+
+    async def compose_stage(
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None,
+        *,
+        model: dict[str, Any],
+        expected: dict[str, dict[str, str]],
+    ) -> None:
+        """See ``_compose_stage_sync``."""
+        await asyncio.get_running_loop().run_in_executor(
+            get_docker_executor(),
+            partial(self._compose_stage_sync, project, files, cwd, env_file, model, expected),
+        )
+
+    def _verify_container_labels_sync(
+        self, project: str, expected: dict[str, dict[str, str]]
+    ) -> list[str]:
+        """Label-policy violations of the project's created containers."""
+        client = self._get_client()
+        try:
+            containers = client.containers.list(
+                all=True, filters={"label": [f"com.docker.compose.project={project}"]}
+            )
+        except DockerException as exc:
+            raise DockerServiceError(f"cannot list containers of {project}: {exc}") from exc
+        violations: list[str] = []
+        seen: set[str] = set()
+        for container in containers:
+            attrs = getattr(container, "attrs", None) or {}
+            labels = (attrs.get("Config") or {}).get("Labels") or {}
+            service = str(labels.get("com.docker.compose.service") or "")
+            if service not in expected:
+                violations.append(
+                    f"container {getattr(container, 'name', '?')} belongs to no "
+                    "service of this revision"
+                )
+                continue
+            seen.add(service)
+            violations += label_policy_violations(service, labels, expected[service])
+        for service in sorted(set(expected) - seen):
+            violations.append(f"service '{service}' has no container")
+        return violations
+
+    def _compose_up_sync(
+        self,
+        project: str,
+        files: list[Path],
+        cwd: Path,
+        env_file: Path | None,
+        expected: dict[str, dict[str, str]],
+    ) -> None:
+        """Create, verify labels, then start (H1).
+
+        ``up --no-start`` creates every container from the images vetted
+        by ``compose_stage`` (no pull, no build); their effective labels
+        are checked against the server's before anything starts, since
+        Traefik reads labels of every container it can see. On a
+        violation the project is taken down and the preview fails. The
+        second ``up`` neither pulls nor recreates: it starts exactly the
+        containers that were checked.
+        """
         wait = int(self._settings.preview_ready_timeout)
+        base = self._compose_cmd(project, files, env_file)
+        self._run_compose(
+            [*base, "up", "--no-start", "--no-build", "--pull", "never", "--remove-orphans"],
+            cwd,
+            COMPOSE_TIMEOUT,
+            "docker compose up --no-start",
+        )
+        violations = self._verify_container_labels_sync(project, expected)
+        if violations:
+            try:
+                self.compose_down(project)
+            except DockerServiceError:
+                logger.warning("compose down after a label refusal failed", exc_info=True)
+            raise LabelPolicyError(
+                "preview refused by the label policy: " + "; ".join(violations)
+            )
         self._run_compose(
             [
-                *self._compose_cmd(project, files, env_file),
-                "up", "-d", "--remove-orphans", "--wait", "--wait-timeout", str(wait),
+                *base, "up", "-d", "--no-build", "--no-recreate", "--pull", "never",
+                "--remove-orphans", "--wait", "--wait-timeout", str(wait),
             ],
             cwd,
             wait + COMPOSE_UP_MARGIN,
@@ -1779,16 +2679,15 @@ class DockerService:
         files: list[Path],
         cwd: Path,
         env_file: Path | None = None,
+        *,
+        expected: dict[str, dict[str, str]],
     ) -> None:
-        """``up -d --remove-orphans --wait``: replaces changed containers
-        in place (upsert) and waits for running/healthy."""
+        """Create + label check + ``up -d --wait`` (see ``_compose_up_sync``):
+        replaces changed containers in place (upsert) and waits for
+        running/healthy."""
         await asyncio.get_running_loop().run_in_executor(
             get_docker_executor(),
-            self._compose_up_sync,
-            project,
-            files,
-            cwd,
-            env_file,
+            partial(self._compose_up_sync, project, files, cwd, env_file, expected),
         )
 
     async def wait_ready(self, hostname: str, timeout: float | None = None) -> None:
@@ -2271,9 +3170,18 @@ class DockerService:
 
         def _remove() -> int:
             removed = 0
-            for container in self._labeled_preview_containers(
+            containers = self._labeled_preview_containers(
                 repo_full_name, f"ephemeral.pr={pr_number}"
-            ):
+            )
+            projects = {
+                str(labels["com.docker.compose.project"])
+                for c in containers
+                if isinstance(labels := getattr(c, "labels", None) or {}, dict)
+                and labels.get("com.docker.compose.project")
+            }
+            for project in sorted(projects):
+                self._detach_traefik_sync(project)
+            for container in containers:
                 try:
                     if self._remove_owned_container_sync(
                         container, repo_full_name, pr_number

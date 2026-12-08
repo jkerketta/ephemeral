@@ -1,0 +1,170 @@
+name: Release
+
+# Pushing a v* tag publishes ghcr.io/<owner>/ephemeral-backend:<version>
+# (linux/amd64, SBOM + max provenance), signs it keylessly with cosign
+# (Sigstore, GitHub OIDC identity of this workflow at the tag) and creates a
+# GitHub Release whose notes are that version's CHANGELOG section plus the
+# image digest and a `cosign verify` command. The tag must equal
+# v + app.__version__. The job runs in the `release` environment (required
+# reviewers) and every action is pinned to a commit SHA; see docs/RELEASING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Required reviewers gate this job (Settings -> Environments -> release).
+    environment: release
+    permissions:
+      contents: write # create the GitHub Release
+      packages: write # push to GHCR (image + signature)
+      id-token: write # keyless cosign signing (Sigstore Fulcio OIDC)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify tag, version and changelog
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' backend/app/__init__.py)"
+          if [ "${TAG}" != "v${version}" ]; then
+            echo "::error::tag ${TAG} does not match backend/app/__init__.py __version__ (${version})"
+            exit 1
+          fi
+          python3 scripts/changelog-section.py "${version}" CHANGELOG.md > "${RUNNER_TEMP}/changelog.md"
+          # GHCR paths must be lowercase; repository_owner keeps its case.
+          image="ghcr.io/$(printf '%s' "${OWNER}" | tr '[:upper:]' '[:lower:]')/ephemeral-backend"
+          case "${version}" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "version=${version}"
+            echo "image=${image}"
+            echo "prerelease=${prerelease}"
+            echo "tags<<EOF"
+            echo "${image}:${version}"
+            if [ "${prerelease}" = false ]; then echo "${image}:latest"; fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ./backend
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            EPHEMERAL_VERSION=${{ steps.meta.outputs.version }}
+            EPHEMERAL_REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.title=ephemeral-backend
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image (keyless)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          case "${DIGEST}" in
+            sha256:*) ;;
+            *) echo "::error::build-push-action returned no digest (${DIGEST})"; exit 1 ;;
+          esac
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Verify the signature
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "https://github.com/${WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            >/dev/null
+
+      - name: Check anonymous pull
+        env:
+          REF: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+        run: |
+          docker logout ghcr.io
+          if ! docker buildx imagetools inspect "${REF}" >/dev/null 2>&1; then
+            echo "::warning::${REF} is not anonymously pullable. New GHCR packages are private: set the package visibility to public (Package settings -> Change visibility)."
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/notes.md"
+          {
+            cat "${RUNNER_TEMP}/changelog.md"
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            python3 installer/ephemeral-cli.py install-command
+            echo '```'
+            echo
+            echo "Upgrade an existing install with \`ephemeral update --to ${TAG}\`."
+            echo "Backend image: \`${IMAGE}:${VERSION}\` (linux/amd64)."
+            echo
+            echo "## Verify the image"
+            echo
+            echo "Digest: \`${DIGEST}\`. The image is signed keylessly with Sigstore"
+            echo "by this repository's release workflow at ${TAG}:"
+            echo
+            echo '```sh'
+            echo "cosign verify ${IMAGE}@${DIGEST} \\"
+            echo "  --certificate-identity https://github.com/${WORKFLOW_REF} \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+          } > "${notes}"
+          flags=(--title "Ephemeral ${TAG}" --notes-file "${notes}")
+          if [ "${PRERELEASE}" = true ]; then flags+=(--prerelease); fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" "${flags[@]}"
+          else
+            gh release create "${TAG}" --verify-tag "${flags[@]}"
+          fi

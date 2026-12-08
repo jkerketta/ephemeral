@@ -59,6 +59,8 @@ def _docker(containers: list[dict[str, Any]] | Exception | None = None) -> Magic
         docker.list_managed_containers = AsyncMock(return_value=containers or [])
     docker.sweep_stale_images = AsyncMock(return_value=[])
     docker.prune_build_cache = AsyncMock()
+    docker.ensure_traefik_edges = AsyncMock(return_value=0)
+    docker.gc_builders = AsyncMock(return_value=[])
     return docker
 
 
@@ -143,7 +145,7 @@ class TestMissingContainers:
             _row(1, served_sha=SHA1),  # gone → rebuild at served sha
             _row(2),  # no served_sha → commit_sha
             _row(3),  # alive
-            _row(4, stack=False),  # legacy single-image row: ignored
+            _row(4, stack=False),  # legacy pre-V2 single-container row: ignored
             _row(5),  # has a pending job
             _row(6, status="failed"),
         )
@@ -265,6 +267,31 @@ class TestGarbageCollection:
         counts = await _run(sessions, docker)
         assert counts["errors"] == 2
         assert counts["active"] == 1
+
+
+class TestBuilderGc:
+    """H3: idle per-repo builders are removed by the GC pass."""
+
+    async def test_live_repos_come_from_containers_rows_and_jobs(self, sessions) -> None:
+        await _add(
+            sessions,
+            _row(2, "running", repo="B/Rows"),
+            _row(3, "failed", repo="c/failed"),
+            Job(repository="D/Job", pr_number=4, kind="upsert", status="pending"),
+            Job(repository="e/done", pr_number=5, kind="upsert", status="done"),
+        )
+        docker = _docker([_container("a/live", 1)])
+        docker.gc_builders = AsyncMock(return_value=["ephemeral-b-x"])
+        counts = await _run(sessions, docker, build_cache_keep_gb=3.0)
+        live, keep = docker.gc_builders.await_args.args
+        assert live == {"a/live", "b/rows", "d/job"}
+        assert keep == 3.0
+        assert counts["builders_removed"] == 1
+
+    async def test_skipped_when_the_daemon_cannot_be_listed(self, sessions) -> None:
+        docker = _docker(DockerServiceError("down"))
+        await _run(sessions, docker)
+        docker.gc_builders.assert_not_awaited()
 
 
 class TestGaugeDiskAndIsolation:

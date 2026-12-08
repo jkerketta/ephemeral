@@ -22,7 +22,8 @@ def _s(**kw) -> Settings:
 def test_ingress_modes(mode: str, scheme: str, entry: str) -> None:
     s = _s(ingress=mode)
     assert ingress.preview_url("h.example", s) == f"{scheme}://h.example"
-    labels = ingress.router_labels("r", "h.example", 3000, s)
+    labels = ingress.router_labels("r", "h.example", 3000, s, network="proj_default")
+    assert labels["traefik.docker.network"] == "proj_default"
     assert labels["traefik.http.routers.r.entrypoints"] == entry
     assert labels["traefik.http.routers.r.rule"] == "Host(`h.example`)"
     assert labels["traefik.http.services.r.loadbalancer.server.port"] == "3000"
@@ -35,7 +36,9 @@ def test_ingress_rejects_unknown_mode() -> None:
 
 
 def test_basic_auth_middleware_escapes_dollars() -> None:
-    labels = ingress.router_labels("r", "h", 80, _s(preview_basic_auth="u:$apr1$x$y"))
+    labels = ingress.router_labels(
+        "r", "h", 80, _s(preview_basic_auth="u:$apr1$x$y"), network="n"
+    )
     assert labels["traefik.http.routers.r.middlewares"] == ingress.PREVIEW_AUTH_MIDDLEWARE
     assert labels[
         f"traefik.http.middlewares.{ingress.PREVIEW_AUTH_MIDDLEWARE}.basicauth.users"

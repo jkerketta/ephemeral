@@ -94,15 +94,16 @@ def test_compose_steps_pass_minimal_env(
         "    environment: ['X=${GITHUB_WEBHOOK_SECRET}']\n"
     )
     service = DockerService(settings=settings)
+    service._client = MagicMock()  # Traefik detach before down (C2)
     with patch(
         "app.services.docker.subprocess.run",
         return_value=MagicMock(returncode=0, stdout=b"{}", stderr=b""),
     ) as m:
         service.normalize_compose("proj", compose_file, tmp_path)
         service._compose_build_sync("proj", [compose_file], tmp_path, None)
-        service._compose_up_sync("proj", [compose_file], tmp_path, None)
+        service._compose_up_sync("proj", [compose_file], tmp_path, None, {})
         service.compose_down("proj")
-    assert m.call_count == 4  # config, build, up, down
+    assert m.call_count == 5  # config, build, create, up, down
     for call in m.call_args_list:
         _assert_minimal(call.kwargs["env"], settings, _secret_env)
 
@@ -206,14 +207,15 @@ def test_real_child_processes_never_see_secrets(
     compose_file = tmp_path / "compose.yaml"
     compose_file.write_text("services:\n  web:\n    image: alpine\n")
     service = DockerService(settings=settings)
+    service._client = MagicMock()  # Traefik detach before down (C2)
     service._fetch_pr_head_sync("o", "r", 1, SHA, tmp_path / "r", token="tok")
     service.normalize_compose("proj", compose_file, tmp_path)
     service._compose_build_sync("proj", [compose_file], tmp_path, None)
-    service._compose_up_sync("proj", [compose_file], tmp_path, None)
+    service._compose_up_sync("proj", [compose_file], tmp_path, None, {})
     service.compose_down("proj")
 
     envs = _dumped_envs(dump)
-    assert len(envs) == 8  # init, fetch, rev-parse, checkout, config, build, up, down
+    assert len(envs) == 9  # init, fetch, rev-parse, checkout, config, build, create, up, down
     for env in envs:
         assert SENTINEL not in "".join(env.values())
         assert "GITHUB_WEBHOOK_SECRET" not in env

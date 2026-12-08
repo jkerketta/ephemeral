@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -123,6 +124,7 @@ class TestWebhookEndpoint:
                     headers={
                         "X-GitHub-Event": "pull_request",
                         "X-Hub-Signature-256": f"sha256={sig}",
+                        "X-GitHub-Delivery": str(uuid.uuid4()),
                         "Content-Type": "application/json",
                     },
                 )
@@ -210,6 +212,7 @@ class TestWebhookEndpoint:
                     headers={
                         "X-GitHub-Event": "pull_request",
                         "X-Hub-Signature-256": f"sha256={sig}",
+                        "X-GitHub-Delivery": str(uuid.uuid4()),
                         "Content-Type": "application/json",
                     },
                 )
@@ -238,6 +241,7 @@ class TestWebhookEndpoint:
                     headers={
                         "X-GitHub-Event": "pull_request",
                         "X-Hub-Signature-256": f"sha256={sig}",
+                        "X-GitHub-Delivery": str(uuid.uuid4()),
                         "Content-Type": "application/json",
                     },
                 )
@@ -258,6 +262,7 @@ class TestWebhookEndpoint:
             headers={
                 "X-GitHub-Event": "installation",
                 "X-Hub-Signature-256": f"sha256={sig}",
+                "X-GitHub-Delivery": str(uuid.uuid4()),
                 "Content-Type": "application/json",
             },
         )
@@ -278,6 +283,7 @@ class TestWebhookEndpoint:
             headers={
                 "X-GitHub-Event": "workflow_run",
                 "X-Hub-Signature-256": f"sha256={sig}",
+                "X-GitHub-Delivery": str(uuid.uuid4()),
                 "Content-Type": "application/json",
             },
         )

@@ -23,8 +23,11 @@ ARG DOCKER_CLI_TGZ_SHA256_X86_64=4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429d
 ARG DOCKER_CLI_TGZ_SHA256_AARCH64=e6b53725a73763ab3f988c73f8772eaed429754c1a579db5ff11f21990fd1817
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates curl coreutils \
+    && apt-get install -y --no-install-recommends git ca-certificates curl coreutils iptables \
     && rm -rf /var/lib/apt/lists/*
+# iptables (Debian's default iptables-nft) is only used by the egress-guard
+# service (guard/egress-guard.sh, host network + NET_ADMIN); the backend
+# itself never touches the host firewall.
 
 # Docker CLI (static binary) + Compose v2 plugin into a cli-plugins
 # search path, so `docker compose ...` works for any user in the image.
@@ -85,5 +88,18 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+
+# Release metadata (W3.1). Declared after the pip layer so a version bump
+# does not invalidate the dependency cache. The default must equal
+# app.__version__ (tests/test_versioning.py); the release workflow passes
+# the tag's version and revision explicitly.
+ARG EPHEMERAL_VERSION=0.1.0
+ARG EPHEMERAL_REVISION=unknown
+LABEL org.opencontainers.image.title="ephemeral-backend" \
+      org.opencontainers.image.description="Ephemeral PR preview orchestrator backend" \
+      org.opencontainers.image.source="https://github.com/jkerketta/ephemeral" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${EPHEMERAL_VERSION}" \
+      org.opencontainers.image.revision="${EPHEMERAL_REVISION}"
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -8,7 +8,7 @@ orchestrator accepts forged webhooks.
 from __future__ import annotations
 
 import importlib.util
-import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -27,7 +27,7 @@ def _load_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    # Point the module at a throwaway checkout so the real ~/.ephemeral
+    # Point the module at a throwaway checkout so the real install's
     # .env can never leak into assertions.
     monkeypatch.setattr(module, "REPO_DIR", tmp_path)
     monkeypatch.setattr(module, "ENV_FILE", tmp_path / ".env")
@@ -87,10 +87,7 @@ class TestWebhookSecretGate:
     ) -> None:
         cli = _load_cli(tmp_path, monkeypatch)
         _write_env(tmp_path, "real-secret")
-        started: list[tuple] = []
-        monkeypatch.setattr(
-            cli, "run_compose", lambda *a, **k: started.append(a)
-        )
+        started = _recording_compose(cli, monkeypatch)
         monkeypatch.setattr(
             cli, "wait_for_health", lambda deadline: True
         )
@@ -138,8 +135,18 @@ def _recording_compose(
     cli: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> list[tuple]:
     calls: list[tuple] = []
-    monkeypatch.setattr(cli, "run_compose", lambda *a, **k: calls.append(a))
+
+    def record(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cli, "run_compose", record)
     return calls
+
+
+# Release mode (no docker-compose.dev.yml in the throwaway checkout) pulls
+# every image before `up`.
+PULL = ("pull", "--ignore-buildable")
 
 
 class TestIngressGates:
@@ -184,7 +191,7 @@ class TestIngressGates:
 
         _call_start(cli)
 
-        assert calls == [("up", "-d")]
+        assert calls == [PULL, ("up", "-d")]
 
     def test_local_start_has_no_profile(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -195,7 +202,7 @@ class TestIngressGates:
 
         _call_start(cli)
 
-        assert calls == [("up", "-d")]
+        assert calls == [PULL, ("up", "-d")]
 
     def test_cloudflare_adds_profile_everywhere(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -216,6 +223,7 @@ class TestIngressGates:
 
         profile = ("--profile", "cloudflare")
         assert calls == [
+            (*profile, *PULL),
             (*profile, "up", "-d", "--build"),
             (*profile, "down"),
             (*profile, "logs", "--follow", "--tail=100", "cloudflared"),
@@ -229,7 +237,7 @@ class TestIngressGates:
         calls = _recording_compose(cli, monkeypatch)
 
         assert cli.main(["start", "--build"]) == 0
-        assert calls == [("up", "-d", "--build")]
+        assert calls == [PULL, ("up", "-d", "--build")]
 
 
 class TestComposeFiles:

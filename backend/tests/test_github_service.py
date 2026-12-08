@@ -518,7 +518,7 @@ class TestPreviewLifecycle:
     async def test_teardown_preview_stops_container(
         self, settings: Settings
     ) -> None:
-        """Legacy single-image rows are still stopped by container id."""
+        """Legacy (pre-V2, single-container) rows are still stopped by container id."""
         service = GitHubService(settings)
 
         mock_record = MagicMock()
@@ -563,7 +563,7 @@ class TestPreviewLifecycle:
     def _capture_overrides(mock_docker: MagicMock) -> list[str]:
         seen: list[str] = []
 
-        async def build(project, files, cwd, env_file=None):
+        async def build(project, files, cwd, env_file=None, builder=None):
             seen.append(Path(files[1]).read_text())
 
         mock_docker.compose_build = AsyncMock(side_effect=build)
@@ -810,12 +810,6 @@ class TestPRDetails:
 
             install_response = MagicMock()
             install_response.status_code = 200
-            install_count = [0]
-            def mock_get_install(*args, **kwargs):
-                install_count[0] += 1
-                if install_count[0] == 1:
-                    return install_response
-                return pr_response
 
             token_response = MagicMock()
             token_response.status_code = 201

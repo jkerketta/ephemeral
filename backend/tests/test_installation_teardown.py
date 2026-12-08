@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
 import json
-from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -35,6 +35,7 @@ def _headers(event: str, body: bytes) -> dict[str, str]:
     return {
         "X-GitHub-Event": event,
         "X-Hub-Signature-256": f"sha256={sig}",
+        "X-GitHub-Delivery": str(uuid.uuid4()),
         "Content-Type": "application/json",
     }
 
@@ -207,7 +208,7 @@ class TestInstallationWebhooks:
         assert response.status_code == 200
         assert response.json()["status"] == "processed"
         assert "teardown scheduled" in response.json()["message"]
-        teardown.assert_awaited_once_with(ANY, ["acme/web"], "acme", None)
+        teardown.assert_awaited_once_with(ANY, ["acme/web"], "acme", ANY)
 
     @pytest.mark.asyncio
     async def test_deleted_without_any_target_is_a_noop(
@@ -267,7 +268,7 @@ class TestInstallationWebhooks:
         assert response.json()["event_type"] == "installation_repositories"
         assert "2 removed repo(s)" in response.json()["message"]
         # Only the removed repos — never the whole account.
-        teardown.assert_awaited_once_with(ANY, ["acme/a", "acme/b"], None, None)
+        teardown.assert_awaited_once_with(ANY, ["acme/a", "acme/b"], None, ANY)
 
     @pytest.mark.asyncio
     async def test_repositories_removed_empty(self, client_factory) -> None:  # type: ignore[no-untyped-def]

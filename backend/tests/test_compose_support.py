@@ -348,7 +348,7 @@ services:
     volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
 """,
         )
-        service._enforce_compose_privilege_policy(compose_file, "owner/trusted")
+        service._enforce_compose_privilege_policy(compose_file, "owner/trusted", False)
 
     def test_unknown_repo_is_never_trusted(
         self, settings: Settings, tmp_path: Path
@@ -549,6 +549,7 @@ class TestComposeDown:
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
 
         with patch(
             "app.services.docker.subprocess.run",
@@ -567,6 +568,7 @@ class TestComposeDown:
         self, settings: Settings, tmp_path: Path
     ) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
         compose_file = tmp_path / "compose.yml"
 
         with patch(
@@ -583,6 +585,7 @@ class TestComposeDown:
 
     def test_raises_on_failure(self, settings: Settings, tmp_path: Path) -> None:
         service = DockerService(settings=settings)
+        service._client = MagicMock()  # Traefik detach (C2) never hits a daemon
         error = subprocess.CalledProcessError(
             returncode=1, cmd=["docker", "compose", "down"], stderr=b"err"
         )

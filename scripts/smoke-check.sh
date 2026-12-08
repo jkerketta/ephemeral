@@ -3,7 +3,7 @@
 #
 # Run ON THE HOST, after `ephemeral start`, to verify every stack property
 # that does not require a real GitHub round-trip. Complements
-# docs/OPERATOR-RUNBOOK.md (§1.3) and docs/VALIDATION.md §3–5.
+# docs/OPERATOR-RUNBOOK.md (Step 1.3).
 
 set -euo pipefail
 
@@ -201,20 +201,21 @@ check_backend_health() {
 check_docker_from_backend() {
   local version
   if ! version="$(compose exec -T ephemeral docker version --format '{{.Server.Version}}')"; then
-    printf 'docker not usable inside ephemeral container; backend needs the socket mounted and the docker CLI installed (see OPERATOR-RUNBOOK.md Step 0.3)'
+    printf 'docker not usable inside ephemeral container; backend needs the socket mounted and the docker CLI installed (see OPERATOR-RUNBOOK.md Step 1.3)'
     return 1
   fi
   printf 'daemon version %s visible from backend' "${version}"
 }
 
 # --- check_db_reachable -------------------------------------------------------
-# Postgres reachable from the backend container over the compose network.
+# Postgres reachable from the backend container over the compose network,
+# with the backend's own DATABASE_URL (the installer generates a password).
 # shellcheck disable=SC2329
 check_db_reachable() {
-  if ! compose exec -T ephemeral python -c "import asyncio, asyncpg
+  if ! compose exec -T ephemeral python -c "import asyncio, asyncpg, os
 async def main():
-    conn = await asyncio.wait_for(
-        asyncpg.connect('postgresql://ephemeral:ephemeral@db:5432/ephemeral'), 10)
+    url = os.environ['DATABASE_URL'].replace('postgresql+asyncpg://', 'postgresql://', 1)
+    conn = await asyncio.wait_for(asyncpg.connect(url), 10)
     await conn.close()
 asyncio.run(main())"; then
     printf 'backend cannot connect to postgres at db:5432'
@@ -228,10 +229,10 @@ asyncio.run(main())"; then
 # shellcheck disable=SC2329
 check_preview_table() {
   local out
-  if ! out="$(compose exec -T ephemeral python -c "import asyncio, asyncpg
+  if ! out="$(compose exec -T ephemeral python -c "import asyncio, asyncpg, os
 async def main():
-    conn = await asyncio.wait_for(
-        asyncpg.connect('postgresql://ephemeral:ephemeral@db:5432/ephemeral'), 10)
+    url = os.environ['DATABASE_URL'].replace('postgresql+asyncpg://', 'postgresql://', 1)
+    conn = await asyncio.wait_for(asyncpg.connect(url), 10)
     n = await conn.fetchval('SELECT count(*) FROM preview_environments')
     print('rows=' + str(n))
     await conn.close()
@@ -259,7 +260,7 @@ check_traefik_api() {
   fi
   # The default stack exposes no API (no :8080 publish, no api@internal
   # router); that is a supported configuration, so note it rather than fail.
-  printf 'Traefik API not exposed (optional; add an api@internal router label, OPERATOR-RUNBOOK Step 1.4)'
+  printf 'Traefik API not exposed (optional; add an api@internal router label, OPERATOR-RUNBOOK Step 1.3)'
   return 0
 }
 

@@ -15,8 +15,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
@@ -30,38 +32,68 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
+      - name: ruff
+        run: pip install ruff==0.8.4 && ruff check backend installer scripts
       - name: shellcheck
-        run: shellcheck installer/*.sh scripts/*.sh
+        run: shellcheck installer/*.sh scripts/*.sh backend/guard/*.sh
       - name: bash -n
-        run: for f in installer/*.sh scripts/*.sh; do bash -n "$f"; done
+        run: for f in installer/*.sh scripts/*.sh backend/guard/*.sh; do bash -n "$f"; done
       - name: py_compile host scripts
-        run: python -m py_compile installer/ephemeral-cli.py scripts/mock-github.py
+        run: python -m py_compile installer/ephemeral-cli.py scripts/mock-github.py scripts/changelog-section.py
       - name: docker compose config
         env:
           GITHUB_WEBHOOK_SECRET: ci-placeholder
         run: |
           docker compose config -q
           docker compose --profile cloudflare config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile cloudflare config -q
           docker compose -f testapp/docker-compose.yml config -q
 
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Build backend image
         run: docker build ./backend
 
   e2e:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - name: Local e2e harness (mock GitHub + real Docker)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Local e2e harness (mock GitHub + real Docker + egress guard)
         env:
           E2E_MIN_FREE_GB: "5"
+          # Isolation scenarios (W2.1/W2.2) must run here, never SKIP.
+          E2E_ISOLATION: "1"
         run: scripts/e2e-local.sh
+      - name: Guard rules were purged on exit
+        run: |
+          if sudo iptables -t mangle -S | grep -q EPHEMERAL; then
+            echo "egress guard rules left behind:"; sudo iptables -t mangle -S; exit 1
+          fi
+          if sudo ip6tables -t mangle -S 2>/dev/null | grep -q EPHEMERAL; then
+            echo "egress guard IPv6 rules left behind:"; sudo ip6tables -t mangle -S; exit 1
+          fi
+      - name: Firewall and Docker state (on failure)
+        if: failure()
+        run: |
+          docker version || true
+          sudo iptables -V || true
+          sudo iptables -t mangle -S || true
+          sudo ip6tables -t mangle -S || true
+          sudo iptables -S FORWARD || true
+          docker ps -a || true
+          docker network ls || true

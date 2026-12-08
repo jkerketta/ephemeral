@@ -15,7 +15,7 @@ ephemeral init --webhook-host ephemeral.example.com --org acme   # organization
 ```
 
 `init` uses GitHub's [App manifest flow]: it starts a one-shot server on
-`127.0.0.1:<random port>`, opens your browser to a local page that posts
+`127.0.0.1:<random port>` (or `--port N`), opens your browser to a local page that posts
 a pre-filled manifest to GitHub, and waits up to 10 minutes for you to
 click **Create GitHub App**. GitHub redirects back to the local callback
 (the `state` parameter is checked), and the CLI exchanges the one-time
@@ -34,14 +34,16 @@ The manifest sets exactly the permissions and events in section 1 below
 (private App, `pull_request` events, webhook
 `https://<webhook-host>/webhook`). Options: `--name` (default
 `ephemeral-<hostname>`), `--url` (homepage, default
-`https://<webhook-host>`), `--no-browser` (print the local URL instead,
-e.g. over SSH with a port forward: `ssh -L <port>:127.0.0.1:<port>`).
+`https://<webhook-host>`), `--no-browser` (print the local URL instead),
+`--port N` (fixed local port, so you can forward it before starting:
+`ssh -L N:127.0.0.1:N <user>@<vm>`; `init` prints that command ready to
+copy).
 Without `--webhook-host`, `EPHEMERAL_TUNNEL_HOST` from `.env` is used.
 
 When it finishes, open the printed `.../installations/new` link, install
 the App on the repositories that should get previews (section 3), then
-run `ephemeral start` (or `ephemeral update` if the stack is running, so
-the backend picks up the new `.env`).
+run `ephemeral start`. If the stack is already running, `ephemeral start`
+recreates the backend so it picks up the new `.env`.
 
 The manual steps below remain the reference and the fallback.
 
@@ -77,7 +79,7 @@ secret would let anyone forge deliveries.
 |---|---|---|
 | Metadata | Read-only (mandatory) | repo lookups and the collaborator-permission check behind the fork label |
 | Contents | Read-only | cloning the PR head (`refs/pull/{n}/head`) |
-| Pull requests | Read & write | reading PR state and the sticky preview comment |
+| Pull requests | Read & write | reading PR state, labels and the label's issue events (fork check), and the sticky preview comment |
 | Commit statuses | Read & write | the `ephemeral/preview` status on the head commit |
 | Deployments | Read & write | the preview environment link on the PR |
 
@@ -106,13 +108,15 @@ Click **Create GitHub App**.
    downloads. Move it somewhere stable and lock it down:
 
    ```bash
-   mkdir -p ~/.ephemeral-secrets
-   mv ~/Downloads/<app-name>.*.private-key.pem ~/.ephemeral-secrets/github-app.pem
-   chmod 600 ~/.ephemeral-secrets/github-app.pem
+   # in the Ephemeral checkout; secrets/ is gitignored
+   mkdir -m 700 -p secrets
+   mv ~/Downloads/<app-name>.*.private-key.pem secrets/github-app.pem
+   chmod 600 secrets/github-app.pem
    ```
 
-   Give the installer this host path (`GITHUB_APP_PRIVATE_KEY_PATH`). The
-   file is mounted read-only into the backend container.
+   Give the installer the absolute path of this file
+   (`GITHUB_APP_PRIVATE_KEY_PATH`). It is mounted read-only into the
+   backend container.
 3. Run `./installer/install.sh` (or edit `.env`) with the App ID, key path
    and webhook secret, then `ephemeral start`.
 
@@ -130,8 +134,8 @@ labeled `ephemeral.web=true`, or a `Dockerfile` (see the README).
 
 - **App settings → Advanced → Recent Deliveries** should show the `ping`
   with a `2xx` response. Click **Redeliver** after fixing anything.
-- Open a test PR. The delivery is answered `202` and a preview comment
-  follows once the build finishes.
+- Open a test PR. The delivery is answered `202`, a **Building** comment
+  appears, and it turns to **Ready** once the preview answers.
 - `401`: the webhook secret in `.env` differs from the App's.
   `503`: the backend is missing the App ID, the key or the secret
   (`ephemeral logs ephemeral`). `404`: `EPHEMERAL_TUNNEL_HOST` does not
@@ -155,19 +159,20 @@ How fork labels work under `EPHEMERAL_FORK_PRS=label`:
 1. Create the label in the repo (Issues → Labels → New label), e.g.
    `ephemeral:preview`.
 2. A fork PR is **not** built when it is opened.
-3. A maintainer reviews the code, then adds the label. Ephemeral checks
-   that the person who added it has **write, maintain or admin** access
-   (via the collaborator-permission API). If they do, the PR is built. If
-   they don't, the label is ignored.
+3. A maintainer reviews the code, then adds the label. The PR is built
+   once Ephemeral has confirmed that the person who added it has **write,
+   maintain or admin** access.
 4. While the label stays on, new pushes to the fork rebuild the preview
    automatically. **Remove the label** to stop that: removing it destroys
    the preview.
 
-Caveats:
+The check runs **before every build**, not only when the label is added.
+Ephemeral reads the PR's current labels and its issue events, takes the most
+recent add or removal of the label, and checks the permission of whoever
+added it (collaborator permission API). So a label applied by a **triage**
+user never builds, even if it stays on through later pushes. Any GitHub API
+error refuses the build; push again to retry.
 
-- The label authorizes the PR, not a specific commit. If you don't trust
-  the author's next push, remove the label after reviewing.
-- The maintainer check runs only on the `labeled` event. Anyone who can
-  apply labels (the **triage** role included) can leave the label on a PR,
-  and later pushes will then build. Grant triage only to people you would
-  trust with this.
+Caveat: the label authorizes the PR, not a specific commit. If you don't
+trust the author's next push, remove the label after reviewing. See
+[`SECURITY-MODEL.md`](./SECURITY-MODEL.md#fork-policy).

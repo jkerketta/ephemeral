@@ -1,6 +1,8 @@
 services:
   traefik:
-    image: traefik:v3.7.13
+    # Infrastructure images are pinned by manifest-list digest (the tag is
+    # kept for readability; Compose resolves the digest). Bump both together.
+    image: traefik:v3.7.13@sha256:24841fe2de7304c149343d877d2923b4c8800a38ba015dea9174c23b20e344a0
     # v3.7.13's arm64 manifest is mislabeled (amd64 binary inside), so pin
     # the platform explicitly; Rosetta emulation is negligible for a router.
     # Override with TRAEFIK_PLATFORM in .env if needed.
@@ -15,7 +17,6 @@ services:
     # it (EPHEMERAL_INGRESS=acme); with no such router Traefik never
     # contacts Let's Encrypt. See docs/INGRESS.md.
     command:
-      - "--api.dashboard=true"
       - "--log.level=INFO"
       - "--accesslog=true"
       - "--entrypoints.web.address=:80"
@@ -43,7 +44,7 @@ services:
   # their public hostnames from the Cloudflare dashboard: route
   # *.<TRAEFIK_DOMAIN> and the webhook host to http://traefik:80.
   cloudflared:
-    image: cloudflare/cloudflared:2026.10.7
+    image: cloudflare/cloudflared:2026.10.7@sha256:4955524aeaa379e154023d5a027c250f7b35041a2e7e950cf13f144bc9b9c5ba
     profiles: ["cloudflare"]
     container_name: ephemeral-cloudflared
     command: tunnel --no-autoupdate run
@@ -58,7 +59,11 @@ services:
       - ephemeral-proxy
 
   ephemeral:
-    build: ./backend
+    # Published release image (W3.3); a fresh install never builds it.
+    # EPHEMERAL_VERSION defaults to this checkout's version (pinned to
+    # app.__version__ by tests/test_versioning.py). Development builds come
+    # from docker-compose.dev.yml (`ephemeral --help`, "Compose files").
+    image: ${EPHEMERAL_IMAGE:-ghcr.io/jkerketta/ephemeral-backend}:${EPHEMERAL_VERSION:-0.1.0}
     container_name: ephemeral
     restart: unless-stopped
     environment:
@@ -92,6 +97,40 @@ services:
       - EPHEMERAL_PREVIEW_CPUS=${EPHEMERAL_PREVIEW_CPUS:-0.5}
       - EPHEMERAL_PREVIEW_PIDS=${EPHEMERAL_PREVIEW_PIDS:-256}
       - EPHEMERAL_PREVIEW_READY_TIMEOUT=${EPHEMERAL_PREVIEW_READY_TIMEOUT:-180}
+      # Egress guard + Traefik wiring (PRD W2.1-W2.3): previews build only
+      # while the guard container is running and healthy, unless
+      # EPHEMERAL_ALLOW_UNGUARDED=true (logged as a warning).
+      - EPHEMERAL_GUARD_CONTAINER=${EPHEMERAL_GUARD_CONTAINER:-ephemeral-egress-guard}
+      - EPHEMERAL_ALLOW_UNGUARDED=${EPHEMERAL_ALLOW_UNGUARDED:-false}
+      - EPHEMERAL_TRAEFIK_CONTAINER=${EPHEMERAL_TRAEFIK_CONTAINER:-traefik}
+      - TRAEFIK_INTERNAL_URL=${TRAEFIK_INTERNAL_URL:-http://traefik:80}
+      - GITHUB_GIT_BASE_URL=${GITHUB_GIT_BASE_URL:-https://github.com}
+      # Every other backend setting (docs/CONFIGURATION.md). There is no
+      # env_file on purpose: .env also holds compose-only secrets such as
+      # CLOUDFLARE_TUNNEL_TOKEN that the backend must not see. Defaults
+      # equal app/config.py (pinned by tests/test_compose_env_passthrough.py).
+      - DEBUG=${DEBUG:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
+      - EPHEMERAL_METRICS=${EPHEMERAL_METRICS:-1}
+      - EPHEMERAL_IMAGE_RETENTION_DAYS=${EPHEMERAL_IMAGE_RETENTION_DAYS:-3}
+      - EPHEMERAL_MAX_CONCURRENT_BUILDS=${EPHEMERAL_MAX_CONCURRENT_BUILDS:-2}
+      - EPHEMERAL_WORKER_POLL_INTERVAL=${EPHEMERAL_WORKER_POLL_INTERVAL:-1.0}
+      - EPHEMERAL_JOB_MAX_ATTEMPTS=${EPHEMERAL_JOB_MAX_ATTEMPTS:-3}
+      - EPHEMERAL_MAX_PREVIEWS=${EPHEMERAL_MAX_PREVIEWS:-10}
+      - EPHEMERAL_PREVIEW_TTL_HOURS=${EPHEMERAL_PREVIEW_TTL_HOURS:-168}
+      - EPHEMERAL_MIN_FREE_GB=${EPHEMERAL_MIN_FREE_GB:-10.0}
+      - EPHEMERAL_DISK_GUARD_PATH=${EPHEMERAL_DISK_GUARD_PATH:-/}
+      - EPHEMERAL_BUILD_CACHE_KEEP_GB=${EPHEMERAL_BUILD_CACHE_KEEP_GB:-10.0}
+      - EPHEMERAL_RECONCILE_INTERVAL=${EPHEMERAL_RECONCILE_INTERVAL:-300.0}
+      - EPHEMERAL_RUN_BACKGROUND_LOOPS=${EPHEMERAL_RUN_BACKGROUND_LOOPS:-true}
+      - EPHEMERAL_BUILDER=${EPHEMERAL_BUILDER:-isolated}
+      - EPHEMERAL_BUILDKIT_IMAGE=${EPHEMERAL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c}
+      - EPHEMERAL_BUILDER_MEMORY=${EPHEMERAL_BUILDER_MEMORY:-2g}
+      - EPHEMERAL_BUILDER_CPUS=${EPHEMERAL_BUILDER_CPUS:-2}
+      - EPHEMERAL_MAX_SERVICES=${EPHEMERAL_MAX_SERVICES:-20}
+      # Same variable that picks the image above.
+      - EPHEMERAL_IMAGE=${EPHEMERAL_IMAGE:-ghcr.io/jkerketta/ephemeral-backend}
     volumes:
       # Docker socket (read-write): the backend builds and runs preview
       # containers, removes them on teardown, and prunes stale images.
@@ -125,8 +164,51 @@ services:
       - "traefik.http.routers.ephemeral-secure.service=ephemeral"
       - "traefik.http.services.ephemeral.loadbalancer.server.port=8000"
 
+  # Host egress guard (PRD W2.2): host firewall rules that stop preview
+  # containers (bridges eph*) and BuildKit RUN steps (docker0) from opening
+  # connections to the LAN, cloud metadata and the host itself; replies and
+  # the public internet still work. It needs host networking and NET_ADMIN
+  # (NET_RAW for iptables-legacy hosts) because the rules live in the
+  # host's network namespace; it gets nothing else (no Docker socket, no
+  # host files, read-only root). Rules are re-ensured every
+  # EPHEMERAL_GUARD_INTERVAL seconds and stay in place when the container
+  # stops (fail-safe); `ephemeral stop --purge` removes them.
+  # This is Linux-host firewalling: under Docker Desktop (macOS/Windows) the
+  # rules land in Docker's VM and isolation is best effort only.
+  # Same image as the backend; script at /app/guard/egress-guard.sh.
+  egress-guard:
+    image: ${EPHEMERAL_IMAGE:-ghcr.io/jkerketta/ephemeral-backend}:${EPHEMERAL_VERSION:-0.1.0}
+    container_name: ephemeral-egress-guard
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run # xtables lock
+    command: ["/app/guard/egress-guard.sh", "run"]
+    environment:
+      - EPHEMERAL_GUARD_INTERFACES=${EPHEMERAL_GUARD_INTERFACES:-eph+ docker0}
+      - EPHEMERAL_GUARD_BLOCK_CIDRS=${EPHEMERAL_GUARD_BLOCK_CIDRS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 168.63.129.16/32}
+      - EPHEMERAL_GUARD_ALLOW_CIDRS=${EPHEMERAL_GUARD_ALLOW_CIDRS:-}
+      - EPHEMERAL_GUARD_ALLOW_DNS=${EPHEMERAL_GUARD_ALLOW_DNS:-true}
+      - EPHEMERAL_GUARD_DNS_SERVERS=${EPHEMERAL_GUARD_DNS_SERVERS:-}
+      - EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS=${EPHEMERAL_GUARD_ALLOW_HOST_TCP_PORTS:-}
+      - EPHEMERAL_GUARD_INTERVAL=${EPHEMERAL_GUARD_INTERVAL:-30}
+    healthcheck:
+      test: ["CMD", "/app/guard/egress-guard.sh", "check"]
+      interval: 15s
+      timeout: 10s
+      retries: 2
+      start_period: 10s
+
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     container_name: ephemeral-db
     restart: unless-stopped
     environment:

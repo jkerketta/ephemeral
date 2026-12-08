@@ -41,8 +41,9 @@ class PreviewEnvironment(Base):
     log_tail: Mapped[str | None] = mapped_column(Text, nullable=True)
     comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     deployment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # Last time a push (opened/synchronize/reopened) was accepted; the
-    # reconciler destroys previews idle longer than PREVIEW_TTL_HOURS.
+    # Last real PR activity (webhook-driven opened/synchronize/reopened);
+    # reconciler/admin rebuilds do not touch it. The reconciler destroys
+    # previews idle longer than PREVIEW_TTL_HOURS.
     last_push_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -75,6 +76,9 @@ class Job(Base):
     branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
     sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
     delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Why the job exists (jobs.REASONS); labels the teardown metric and
+    # keeps reconciler rebuilds from resetting the TTL clock.
+    reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -90,12 +94,22 @@ class Job(Base):
 
 
 class Delivery(Base):
-    """Durable replay protection: X-GitHub-Delivery IDs seen (24 h TTL)."""
+    """Durable replay protection (24 h TTL): X-GitHub-Delivery IDs seen and
+    the SHA-256 of each verified body.
+
+    The delivery header is not covered by the HMAC, so whoever captured one
+    signed delivery could replay it under a fresh ID; the body hash catches
+    that. Rows written before revision 0003 have no hash (NULL).
+    """
 
     __tablename__ = "deliveries"
+    __table_args__ = (
+        Index("uq_deliveries_body_sha256", "body_sha256", unique=True),
+    )
 
     delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     repository: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    body_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

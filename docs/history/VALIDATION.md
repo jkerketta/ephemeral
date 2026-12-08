@@ -62,7 +62,7 @@ at the end of [`testing-phase4.md`](./testing-phase4.md) uses the same steps.
 ## 4. Compose stack flow [live host]
 
 Use [`jkerketta/ephemeral-test-app`](https://github.com/jkerketta/ephemeral-test-app)
-(source of truth: [`testapp/`](../testapp)). Full walkthrough with expected
+(source of truth: [`testapp/`](../../testapp)). Full walkthrough with expected
 outputs lives in [`testing-phase4.md`](./testing-phase4.md); summarized:
 
 | # | Criterion | Steps | Expected |

@@ -2,7 +2,8 @@
 
 GitHub marks a delivery as failed unless the server responds within 10
 seconds, so the webhook never builds: after signature verification it
-records the delivery ID (durable replay protection, ``deliveries``),
+records the delivery ID and the SHA-256 of the verified body (durable
+replay protection, ``deliveries``),
 evaluates the trust policy and inserts ``upsert``/``destroy`` rows into
 the durable job queue (``app.services.jobs``) in one transaction, then
 acknowledges. ``app.services.worker`` runs the jobs.
@@ -16,6 +17,7 @@ so a crash after the 2xx can never lose accepted work.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from typing import Any
@@ -83,6 +85,10 @@ async def _read_body_capped(request: Request) -> bytes | None:
     return b"".join(chunks)
 
 
+# X-GitHub-Delivery is a GUID; the column is String(64). Anything longer
+# is not from GitHub and would only make the insert fail with a 500.
+MAX_DELIVERY_ID_LENGTH = 64
+
 # Installation teardowns discover label-only previews (containers without a
 # DB row) through the docker executor, which long builds can occupy; the
 # lookup is bounded so the webhook still answers within GitHub's 10 s.
@@ -91,23 +97,37 @@ LABEL_DISCOVERY_TIMEOUT_SECONDS = 5.0
 
 
 async def record_delivery(
-    db: AsyncSession, delivery_id: str, repository: str | None
+    db: AsyncSession,
+    delivery_id: str,
+    repository: str | None,
+    body_sha256: str | None = None,
 ) -> bool:
-    """Insert ``delivery_id`` into ``deliveries``; False when already seen.
+    """Record a delivery in ``deliveries``; False when already seen.
+
+    Both the delivery ID and the SHA-256 of the verified body are unique:
+    the ``X-GitHub-Delivery`` header is not covered by the HMAC, so a
+    captured delivery replayed under a fresh ID is caught by its body.
 
     The row is flushed inside the caller's transaction, so it is
     committed together with the jobs the delivery enqueues: a delivery
     whose processing fails (rollback) may be redelivered. Rows expire
-    after 24 h (``jobs.prune_deliveries``, run by the reconciler).
+    after 24 h (pruned by the reconciler), after which an old body is
+    accepted again; GitHub signs no timestamp, so that window is the limit.
     """
-    db.add(Delivery(delivery_id=delivery_id, repository=repository))
+    db.add(
+        Delivery(
+            delivery_id=delivery_id,
+            repository=repository,
+            body_sha256=body_sha256,
+        )
+    )
     try:
         await db.flush()
     except IntegrityError:
         await db.rollback()
         logger.warning(
-            "Duplicate webhook delivery '%s' for repo=%s rejected "
-            "(possible replay)",
+            "Duplicate webhook delivery '%s' (same delivery ID or same "
+            "signed body) for repo=%s rejected (possible replay)",
             delivery_id,
             repository,
         )
@@ -250,6 +270,8 @@ async def handle_pull_request(
 
     owner, repo = event.repository_full_name.split("/", 1)
 
+    # Early filter only: create_preview re-verifies the labeler from the
+    # issue events API before every build (W2.4, policy.build_authorization_refusal).
     if decision.check_maintainer and not await is_maintainer(
         get_github_service(), owner, repo, event.sender_login
     ):
@@ -273,6 +295,7 @@ async def handle_pull_request(
         "branch": event.branch if kind == "upsert" else None,
         "sha": event.commit_sha if kind == "upsert" else None,
         "delivery_id": delivery_id,
+        "reason": _job_reason(event.action),
     }
     if db is not None:
         await jobs.enqueue(db, **fields)
@@ -350,6 +373,7 @@ async def enqueue_installation_teardowns(
             pr_number=number,
             kind="destroy",
             delivery_id=delivery_id,
+            reason="installation",
         )
 
     logger.info(
@@ -358,6 +382,12 @@ async def enqueue_installation_teardowns(
         account_login,
     )
     return len(targets)
+
+
+def _job_reason(action: str | None) -> str | None:
+    """Map a PR action to a job reason (None when not a known reason)."""
+    action = "draft" if action == "converted_to_draft" else action
+    return action if action in jobs.REASONS else None
 
 
 async def handle_installation(
@@ -432,8 +462,9 @@ async def receive_webhook(
 ) -> JSONResponse:
     """Accept and validate GitHub webhook payloads.
 
-    Verifies the HMAC-SHA256 signature, parses the event, then records
-    the delivery and enqueues any resulting jobs in one transaction
+    Verifies the HMAC-SHA256 signature, requires ``X-GitHub-Delivery``
+    (400 without it), parses the event, then records the delivery and
+    enqueues any resulting jobs in one transaction
     before responding.
     """
     if not is_configured():
@@ -459,6 +490,18 @@ async def receive_webhook(
     except WebhookVerificationError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
+    # Replay protection keys on the delivery ID, so it is mandatory
+    # (GitHub always sends one).
+    delivery_id = (x_github_delivery or "").strip()
+    if not delivery_id:
+        raise HTTPException(
+            status_code=400, detail="Missing X-GitHub-Delivery header"
+        )
+    if len(delivery_id) > MAX_DELIVERY_ID_LENGTH:
+        raise HTTPException(
+            status_code=400, detail="Invalid X-GitHub-Delivery header"
+        )
+
     event_type = x_github_event or "unknown"
     try:
         # Parse the exact bytes that were HMAC-verified above (the body
@@ -468,21 +511,17 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     event = parse_webhook_event(event_type, payload)
-    delivery_id = x_github_delivery or None
+    body_sha256 = hashlib.sha256(raw_body).hexdigest()
 
     async with async_session() as db:
-        # Replay protection: reject delivery IDs already seen (durable,
-        # 24 h TTL). A missing header is accepted (GitHub always sends it).
-        if delivery_id:
-            if not await record_delivery(db, delivery_id, event.repository_full_name):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Duplicate delivery rejected",
-                )
-        else:
-            logger.warning(
-                "Missing X-GitHub-Delivery header; accepting without "
-                "replay protection"
+        # Replay protection (durable, 24 h TTL): reject a delivery ID or a
+        # signed body already seen.
+        if not await record_delivery(
+            db, delivery_id, event.repository_full_name, body_sha256
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Duplicate delivery rejected",
             )
 
         handler_result: dict[str, str]

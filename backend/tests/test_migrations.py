@@ -12,7 +12,9 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.database import BASELINE_REVISION, Base, init_db
+from app.database import Base, init_db
+
+HEAD_REVISION = "0003_delivery_body_sha256"
 
 PHASE1_TABLE_SQL = """
 CREATE TABLE preview_environments (
@@ -54,7 +56,7 @@ async def test_fresh_db_matches_models(tmp_path: Path) -> None:
         async with engine.connect() as conn:
             diff = await conn.run_sync(_diff)
         assert diff == []
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
     finally:
         await engine.dispose()
 
@@ -82,7 +84,7 @@ async def test_legacy_db_is_guarded_then_stamped(tmp_path: Path) -> None:
             columns, tables = await conn.run_sync(_inspect)
         assert {"stack", "image_tag", "last_push_at", "log_tail"} <= columns
         assert {"jobs", "deliveries", "alembic_version"} <= tables
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
     finally:
         await engine.dispose()
 
@@ -93,6 +95,108 @@ async def test_init_db_is_idempotent(tmp_path: Path) -> None:
     try:
         await init_db(engine)
         await init_db(engine)
-        assert await _version(engine) == BASELINE_REVISION
+        assert await _version(engine) == HEAD_REVISION
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_0002_downgrade_and_upgrade_round_trip(tmp_path: Path) -> None:
+    from alembic import command as alembic_command
+    from alembic.config import Config
+
+    from app.database import _BACKEND_DIR
+
+    engine = _engine(tmp_path / "roundtrip.db")
+
+    def _cols(sync_conn):  # type: ignore[no-untyped-def]
+        return {c["name"] for c in sa_inspect(sync_conn).get_columns("jobs")}
+
+    def _run(sync_conn, action):  # type: ignore[no-untyped-def]
+        cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+        cfg.attributes["connection"] = sync_conn
+        if action == "down":
+            alembic_command.downgrade(cfg, "0001_baseline")
+        else:
+            alembic_command.upgrade(cfg, "head")
+
+    try:
+        await init_db(engine)
+        async with engine.begin() as conn:
+            assert "reason" in await conn.run_sync(_cols)
+            await conn.run_sync(_run, "down")
+        async with engine.connect() as conn:
+            assert "reason" not in await conn.run_sync(_cols)
+        async with engine.begin() as conn:
+            await conn.run_sync(_run, "up")
+        async with engine.connect() as conn:
+            assert "reason" in await conn.run_sync(_cols)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_0003_downgrade_and_upgrade_round_trip(tmp_path: Path) -> None:
+    """0003 adds deliveries.body_sha256 (unique, nullable): rows recorded
+    at 0002 survive the upgrade with a NULL hash and never collide."""
+    from alembic import command as alembic_command
+    from alembic.config import Config
+
+    from app.database import _BACKEND_DIR
+
+    engine = _engine(tmp_path / "roundtrip3.db")
+
+    def _shape(sync_conn):  # type: ignore[no-untyped-def]
+        insp = sa_inspect(sync_conn)
+        cols = {c["name"] for c in insp.get_columns("deliveries")}
+        indexes = {
+            i["name"]: bool(i["unique"]) for i in insp.get_indexes("deliveries")
+        }
+        return cols, indexes
+
+    def _run(sync_conn, target):  # type: ignore[no-untyped-def]
+        cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+        cfg.attributes["connection"] = sync_conn
+        if target == "head":
+            alembic_command.upgrade(cfg, "head")
+        else:
+            alembic_command.downgrade(cfg, target)
+
+    try:
+        await init_db(engine)
+        async with engine.connect() as conn:
+            cols, indexes = await conn.run_sync(_shape)
+        assert "body_sha256" in cols
+        assert indexes.get("uq_deliveries_body_sha256") is True
+
+        async with engine.begin() as conn:
+            await conn.run_sync(_run, "0002_job_reason")
+        async with engine.connect() as conn:
+            cols, indexes = await conn.run_sync(_shape)
+        assert "body_sha256" not in cols
+        assert "uq_deliveries_body_sha256" not in indexes
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO deliveries (delivery_id, repository) "
+                    "VALUES ('legacy-1', 'o/r'), ('legacy-2', 'o/r')"
+                )
+            )
+
+        async with engine.begin() as conn:
+            await conn.run_sync(_run, "head")
+        async with engine.connect() as conn:
+            cols, indexes = await conn.run_sync(_shape)
+            rows = (
+                await conn.execute(
+                    text("SELECT delivery_id, body_sha256 FROM deliveries ORDER BY 1")
+                )
+            ).all()
+        assert "body_sha256" in cols
+        assert indexes.get("uq_deliveries_body_sha256") is True
+        assert [tuple(r) for r in rows] == [("legacy-1", None), ("legacy-2", None)]
+        assert await _version(engine) == HEAD_REVISION
     finally:
         await engine.dispose()

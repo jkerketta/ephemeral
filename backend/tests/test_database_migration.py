@@ -189,7 +189,6 @@ class TestStackColumnMigrationGuard:
         try:
             await init_db(engine)
 
-            from app.database import Base
 
             def _columns(sync_conn):  # type: ignore[no-untyped-def]
                 from sqlalchemy import inspect as sa_inspect

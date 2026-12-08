@@ -37,6 +37,10 @@ _HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # safety margin into one constant.
 INSTALLATION_TOKEN_TTL_SECONDS = 55 * 60
 
+# Issue events pagination for the build-time fork-label check (W2.4).
+ISSUE_EVENTS_PER_PAGE = 100
+ISSUE_EVENTS_MAX_PAGES = 10
+
 
 _preview_locks: dict[tuple[str, int], asyncio.Lock] = {}
 _preview_locks_guard = asyncio.Lock()
@@ -323,6 +327,50 @@ class GitHubService:
 
         return await self._call_with_fresh_token_on_401(owner, repo, send)
 
+    async def get_issue_events(
+        self, owner: str, repo: str, number: int
+    ) -> list[dict[str, Any]]:
+        """Every issue event of a PR (``per_page=100``, ≤ 10 pages).
+
+        Raises GitHubAPIError on any non-200 page, a malformed payload, or
+        when the cap is hit with more pages left: the caller needs the
+        complete (newest) history, so a truncated one is an error.
+        """
+
+        async def send(token: str) -> list[dict[str, Any]]:
+            url = (
+                f"{self._settings.github_api_base_url}"
+                f"/repos/{owner}/{repo}/issues/{number}/events"
+            )
+            events: list[dict[str, Any]] = []
+            async with httpx.AsyncClient() as client:
+                for page in range(1, ISSUE_EVENTS_MAX_PAGES + 1):
+                    response = await client.get(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "application/vnd.github+json",
+                        },
+                        params={"per_page": ISSUE_EVENTS_PER_PAGE, "page": page},
+                    )
+                    if response.status_code != 200:
+                        raise GitHubAPIError(
+                            f"Failed to list issue events: {response.status_code}",
+                            status_code=response.status_code,
+                        )
+                    batch = response.json()
+                    if not isinstance(batch, list):
+                        raise GitHubAPIError("issue events payload is not a list")
+                    events.extend(e for e in batch if isinstance(e, dict))
+                    if len(batch) < ISSUE_EVENTS_PER_PAGE:
+                        return events
+            raise GitHubAPIError(
+                f"more than {ISSUE_EVENTS_MAX_PAGES * ISSUE_EVENTS_PER_PAGE} "
+                "issue events; history too long to verify"
+            )
+
+        return await self._call_with_fresh_token_on_401(owner, repo, send)
+
     async def create_commit_status(
         self,
         owner: str,
@@ -371,6 +419,12 @@ class GitHubService:
         for an access token. Returns ``(token, installation_id)`` so
         callers can evict exactly this installation's cache entry.
         """
+        installation_id = await self._installation_id_for_repo(owner, repo)
+        token = await self.get_installation_token(installation_id)
+        return token, installation_id
+
+    async def _installation_id_for_repo(self, owner: str, repo: str) -> int:
+        """The App installation id covering ``owner/repo``."""
         jwt_token = self.generate_jwt()
         url = (
             f"{self._settings.github_api_base_url}"
@@ -390,9 +444,39 @@ class GitHubService:
                     f"{response.status_code} {response.text}",
                     status_code=response.status_code,
                 )
-            installation_id = response.json()["id"]
-        token = await self.get_installation_token(installation_id)
-        return token, installation_id
+            return response.json()["id"]
+
+    async def get_fetch_token(self, owner: str, repo: str) -> str:
+        """A token for the PR fetch only: this one repository, ``contents:
+        read`` (L4).
+
+        Minted per fetch and never cached, so it is never confused with
+        the installation-wide token used for comments, statuses and
+        deployments. The fetch hands it to a git subprocess that talks to
+        a PR-controlled remote ref; downscoping limits what a leak could do.
+        """
+        installation_id = await self._installation_id_for_repo(owner, repo)
+        jwt_token = self.generate_jwt()
+        url = (
+            f"{self._settings.github_api_base_url}"
+            f"/app/installations/{installation_id}/access_tokens"
+        )
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {jwt_token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                json={"repositories": [repo], "permissions": {"contents": "read"}},
+            )
+        if response.status_code != 201:
+            raise GitHubAPIError(
+                f"Failed to get a scoped fetch token: {response.status_code} "
+                f"{response.text}",
+                status_code=response.status_code,
+            )
+        return response.json()["token"]
 
     # --- Preview lifecycle (plan §1.5) ---
 
@@ -431,11 +515,11 @@ class GitHubService:
             )
 
     async def _installation_token(self, owner: str, repo: str) -> str:
-        """Installation token for the PR fetch, as a pipeline failure."""
+        """Repo-scoped read-only token for the PR fetch, as a pipeline failure."""
         from app.services.docker import DockerServiceError
 
         try:
-            token, _ = await self._get_token_for_repo(owner, repo)
+            token = await self.get_fetch_token(owner, repo)
         except (GitHubServiceError, httpx.HTTPError, KeyError) as exc:
             raise DockerServiceError(
                 f"could not obtain a GitHub installation token for "
@@ -443,30 +527,84 @@ class GitHubService:
             ) from exc
         return token
 
-    async def _admission_refusal(
-        self, docker_service: Any, record: Any, was_running: bool
-    ) -> str | None:
-        """Why this build must not start (disk guard, preview cap), or None.
+    async def _egress_guard_refusal(self) -> str | None:
+        """W2.3: refuse when the egress guard is inactive (non-local ingress).
+
+        ``local`` ingress or ``EPHEMERAL_ALLOW_UNGUARDED=true`` only log a
+        warning. An invalid ingress value counts as non-local (fail closed).
+        """
+        from app.services.docker import egress_guard_status
+
+        settings = self._settings
+        status = await egress_guard_status(settings)
+        if status.active:
+            return None
+        try:
+            mode = ingress.ingress_mode(settings)
+        except ValueError:
+            mode = settings.ingress
+        if mode == "local":
+            logger.warning(
+                "Egress guard inactive (%s); building anyway because "
+                "EPHEMERAL_INGRESS=local",
+                status.detail,
+            )
+            return None
+        if settings.allow_unguarded:
+            logger.warning(
+                "Egress guard inactive (%s); building anyway because "
+                "EPHEMERAL_ALLOW_UNGUARDED=true: this preview can reach the "
+                "LAN, the host and cloud metadata",
+                status.detail,
+            )
+            return None
+        return (
+            f"egress guard inactive: {status.detail}; preview not built. "
+            f"Start the egress guard (`ephemeral start`) so container "
+            f"'{settings.guard_container}' is running and healthy, or set "
+            "EPHEMERAL_ALLOW_UNGUARDED=true to build without network isolation"
+        )
+
+    async def _admission(
+        self,
+        docker_service: Any,
+        record: Any,
+        was_running: bool,
+        owner: str = "",
+        repo: str = "",
+        pr_number: int = 0,
+    ) -> tuple[str | None, bool]:
+        """``(refusal, is_fork)``: why this build must not start (None =
+        go) and whether the PR comes from a fork (True when unknown, H4).
 
         Checked after the row is recorded as ``building`` and before the
-        fetch. A PR that already had a running preview (a rebuild) never
-        counts against the cap; the disk guard applies to every build.
+        fetch: disk guard, egress guard (W2.3), build-time fork
+        authorization (W2.4), preview cap. A PR that already had a running
+        preview (a rebuild) never counts against the cap; the other checks
+        apply to every build.
         """
         from app.services.docker import disk_guard_reason
+        from app.services.policy import build_authorization
 
         reason = disk_guard_reason(self._settings)
         if reason:
-            return reason
+            return reason, True
+        reason = await self._egress_guard_refusal()
+        if reason:
+            return reason, True
+        auth = await build_authorization(self, owner, repo, pr_number, self._settings)
+        if auth.refusal:
+            return auth.refusal, auth.is_fork
         cap = self._settings.max_previews
         if docker_service._db is None or record is None or was_running or cap <= 0:
-            return None
+            return None, auth.is_fork
         active = await docker_service.count_active_previews(exclude_id=record.id)
         if active >= cap:
             return (
                 f"preview limit reached ({active} active); close another PR "
                 "or raise EPHEMERAL_MAX_PREVIEWS"
-            )
-        return None
+            ), auth.is_fork
+        return None, auth.is_fork
 
     async def create_preview(
         self,
@@ -477,6 +615,7 @@ class GitHubService:
         commit_sha: str,
         *,
         docker_service: Any | None = None,
+        reset_ttl: bool = True,
     ) -> dict[str, str | None]:
         """Create or update (upsert) the preview for a PR head.
 
@@ -496,7 +635,9 @@ class GitHubService:
             AdmissionRefusedError,
             DockerService,
             DockerServiceError,
+            LabelPolicyError,
             SupersededError,
+            expected_container_labels,
             preview_hostname,
             render_override,
             sanitize_log_tail,
@@ -554,8 +695,10 @@ class GitHubService:
                     record.branch = branch
                     record.commit_sha = commit_sha
                     record.status = "building"
-                # TTL input: the last accepted push (reconciler, C2).
-                record.last_push_at = datetime.now(timezone.utc)
+                # TTL input: the last real PR activity (reconciler, C2).
+                # Reconciler/admin rebuilds (reset_ttl=False) keep it.
+                if reset_ttl or record.last_push_at is None:
+                    record.last_push_at = datetime.now(timezone.utc)
                 await db.commit()
 
             ctx = NotifyContext(owner, repo, pr_number, commit_sha, record)
@@ -571,8 +714,8 @@ class GitHubService:
             token: str | None = None
             stage = "admission"
             try:
-                refusal = await self._admission_refusal(
-                    docker_service, record, was_running
+                refusal, is_fork = await self._admission(
+                    docker_service, record, was_running, owner, repo, pr_number
                 )
                 if refusal:
                     raise AdmissionRefusedError(refusal)
@@ -592,29 +735,40 @@ class GitHubService:
                     )
                     stage = "policy"
                     compose_file, model = await docker_service.prepare_compose(
-                        checkout, project, full_repo, env_file
+                        checkout, project, full_repo, env_file, is_fork=is_fork
                     )
+                    naming = {
+                        "settings": self._settings,
+                        "repo_full_name": full_repo,
+                        "pr_number": pr_number,
+                        "sha": commit_sha,
+                        "preview_id": str(record.id) if record is not None else "",
+                        "router": router,
+                        "hostname": hostname,
+                        "project": project,
+                    }
                     override = work / "override.yml"
                     override.write_text(
-                        render_override(
-                            model,
-                            settings=self._settings,
-                            repo_full_name=full_repo,
-                            pr_number=pr_number,
-                            sha=commit_sha,
-                            preview_id=str(record.id) if record is not None else "",
-                            router=router,
-                            hostname=hostname,
-                        )
+                        render_override(model, is_fork=is_fork, **naming)
                     )
+                    expected = expected_container_labels(model, **naming)
                     files = [compose_file, override]
 
                     stage = "build"
-                    await docker_service.compose_build(project, files, checkout, env_file)
+                    builder = await docker_service.ensure_builder(full_repo)
+                    await docker_service.compose_build(
+                        project, files, checkout, env_file, builder=builder
+                    )
+                    # Vet image labels before any container is touched,
+                    # so a refused revision keeps the old preview (H1).
+                    stage = "labels"
+                    await docker_service.compose_stage(
+                        project, files, checkout, env_file,
+                        model=model, expected=expected,
+                    )
 
-                    await docker_service._ensure_network()
                     if legacy_container:
-                        # Pre-V2 single-image preview shares the router
+                        # A pre-V2 row's lone container shares the router
                         # name; retire it before the stack takes over.
                         try:
                             await docker_service.stop_container(legacy_container)
@@ -625,14 +779,25 @@ class GitHubService:
                                 exc_info=True,
                             )
                     stage = "up"
+                    # Compose recreates a network whose config diverged
+                    # (e.g. first rebuild after an upgrade); a foreign
+                    # Traefik endpoint would make that fail, so detach it
+                    # for the duration of `up` (C2).
+                    await docker_service.detach_traefik(project)
                     try:
                         await docker_service.compose_up_wait(
-                            project, files, checkout, env_file
+                            project, files, checkout, env_file, expected=expected
                         )
+                    except LabelPolicyError:
+                        raise
                     except DockerServiceError as exc:
                         raise DockerServiceError(
                             f"preview did not become ready: {exc}", output=exc.output
                         ) from exc
+                try:
+                    await docker_service.connect_traefik(project)
+                except DockerServiceError as exc:
+                    raise DockerServiceError(f"preview did not become ready: {exc}") from exc
                 await docker_service.wait_ready(hostname)
 
             except SupersededError as exc:
@@ -738,14 +903,16 @@ class GitHubService:
     ) -> dict[str, str]:
         """Tear down a preview environment.
 
-        ``reason`` labels ``ephemeral_teardowns_total`` (closed, ttl,
+        ``reason`` labels ``ephemeral_teardowns_total`` (job reason: closed, ttl,
         orphan, admin, installation).
 
         ``compose down -v --rmi local --remove-orphans`` for the current
         and legacy project names, a label sweep for leftovers (only
         containers proving ownership via ``ephemeral.managed``/``repo``/
-        ``pr`` labels), legacy single-image rows via ``stop_container``,
-        then ``notifier.removed`` and the DB row is deleted.
+        ``pr`` labels), rows left by pre-V2 releases (one container,
+        ``stack`` false; the current pipeline only creates compose
+        projects) via ``stop_container``, then ``notifier.removed`` and
+        the DB row is deleted.
         """
         from app.services.docker import DockerService, DockerServiceError
 

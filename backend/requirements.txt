@@ -10,7 +10,7 @@ PyJWT[crypto]==2.9.0
 cryptography==43.0.0
 docker==7.1.0
 GitPython==3.1.43
-aiosqlite==0.20.0
+aiosqlite==0.22.1
 prometheus-client==0.21.1
 alembic==1.14.0
 

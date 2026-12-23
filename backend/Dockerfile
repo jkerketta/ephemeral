@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # The backend orchestrates previews by shelling out to `git` and
 # `docker` / `docker compose` / `docker buildx` against the mounted

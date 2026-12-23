@@ -2,7 +2,7 @@ services:
   traefik:
     # Infrastructure images are pinned by manifest-list digest (the tag is
     # kept for readability; Compose resolves the digest). Bump both together.
-    image: traefik:v3.7.13@sha256:24841fe2de7304c149343d877d2923b4c8800a38ba015dea9174c23b20e344a0
+    image: traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267
     # v3.7.13's arm64 manifest is mislabeled (amd64 binary inside), so pin
     # the platform explicitly; Rosetta emulation is negligible for a router.
     # Override with TRAEFIK_PLATFORM in .env if needed.

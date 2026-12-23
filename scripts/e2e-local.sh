@@ -601,12 +601,15 @@ EOF
 }
 
 write_compose() {
+  local traefik_image postgres_image
+  traefik_image="$(docker compose -f "${REPO_DIR}/docker-compose.yml" config --images traefik)" || die "could not resolve Traefik image"
+  postgres_image="$(docker compose -f "${REPO_DIR}/docker-compose.yml" config --images db)" || die "could not resolve Postgres image"
   COMPOSE_FILE="${TMP}/docker-compose.e2e.yml"
   cat >"${COMPOSE_FILE}" <<EOF
 name: ${PROJECT}
 services:
   e2e-traefik:
-    image: traefik:v3.7.13
+    image: ${traefik_image}
     platform: ${TRAEFIK_PLATFORM}
     container_name: ${PROJECT}-traefik
     security_opt: ["no-new-privileges:true"]
@@ -690,7 +693,7 @@ services:
       start_period: 5s
 
   e2e-db:
-    image: postgres:16-alpine
+    image: ${postgres_image}
     container_name: ${PROJECT}-db
     environment:
       POSTGRES_USER: ephemeral
@@ -971,6 +974,15 @@ no_leftovers() {
     && [[ -z "$(docker volume ls -q --filter label=ephemeral.managed=true --filter "label=ephemeral.repo=${REPO_FULL}")" ]]
 }
 
+pr_teardown_complete() {
+  local pr="$1" containers networks
+  containers="$(docker ps -aq --filter label=ephemeral.managed=true --filter "label=ephemeral.repo=${REPO_FULL}" --filter "label=ephemeral.pr=${pr}")" || return 1
+  networks="$(docker network ls --format '{{.Name}}')" || return 1
+  [[ -z "${containers}" ]] \
+    && ! grep -Eq "^ephemeral-pr-${pr}-e2e-app-[0-9a-f]{6}_" <<<"${networks}" \
+    && backend_healthy
+}
+
 scenario_close() {
   local code pr sha
   for pr in "${PR}" "${PR2}"; do
@@ -979,6 +991,11 @@ scenario_close() {
     set_mock_head "${sha}" closed "${pr}"
     code="$(send_webhook closed "${sha}" "${pr}")"
     [[ "${code}" == 202 ]] || { echo "PR ${pr} close webhook returned ${code}, expected 202"; return 1; }
+    # Detaching Traefik from a preview bridge changes its network endpoints.
+    # Wait for that teardown and a healthy route before the next webhook.
+    wait_until "${CLOSE_TIMEOUT}" pr_teardown_complete "${pr}" || {
+      echo "PR ${pr} teardown or backend route did not settle"; return 1;
+    }
   done
   wait_until "${CLOSE_TIMEOUT}" no_leftovers || {
     echo "leftovers after ${CLOSE_TIMEOUT}s: $(docker ps -a --filter "label=ephemeral.repo=${REPO_FULL}" --format '{{.Names}}' | tr '\n' ' ')"

@@ -167,7 +167,8 @@ def test_only_backend_and_guard_use_the_release_image(compose: dict) -> None:
 
 def test_traefik_platform_pin_is_kept(compose: dict) -> None:
     traefik = compose["services"]["traefik"]
-    assert traefik["image"].startswith("traefik:v3.8.2@sha256:")
+    assert traefik["image"].startswith("traefik:")
+    assert _PINNED.fullmatch(traefik["image"])
     assert traefik["platform"] == "${TRAEFIK_PLATFORM:-linux/amd64}"
 
 
